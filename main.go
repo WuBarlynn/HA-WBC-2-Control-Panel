@@ -84,6 +84,17 @@ func main() {
 	if err := homeKitManager.Start(); err != nil {
 		// 控制台仍可启动，管理员可在系统设置中修正端口或重新启用。
 		log.Printf("[homekit] 自动启动失败: %v", err)
+		// 开机早期局域网接口可能尚未就绪，稍后自动重试，避免 HomeKit 一直未启动。
+		go func() {
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+			for range ticker.C {
+				if err := homeKitManager.Start(); err == nil {
+					log.Printf("[homekit] 自动重试启动成功")
+					return
+				}
+			}
+		}()
 	}
 
 	httpServer := &http.Server{

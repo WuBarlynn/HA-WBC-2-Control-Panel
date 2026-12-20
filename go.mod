@@ -24,3 +24,7 @@ require (
 	golang.org/x/tools v0.51.0 // indirect
 	gopkg.in/Regis24GmbH/go-diacritics.v2 v2.0.3 // indirect
 )
+
+// 修复：网卡重配（如 OpenWrt 开机时的 netifd reload）会清掉 mDNS 组播成员，
+// 这里使用本地补丁版 dnssd，在链路变化和定时任务中重新加入组播组。
+replace github.com/brutella/dnssd => ./third_party/dnssd
