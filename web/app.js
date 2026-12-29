@@ -735,11 +735,14 @@ function cardInnerHTML(item) {
   const d = item.device;
   const info = item.info || {};
   const state = item.deviceState || {};
+  const powerKnown = typeof state.pW === "boolean";
   const powerOn = state.pW === true;
   const powerBadge = !item.online
     ? `<span class="badge">离线</span>`
     : item.deviceState
-      ? (powerOn
+      ? (!powerKnown
+          ? `<span class="badge warn"><svg class="icon"><use href="#i-monitor"/></svg>电源状态未知</span>`
+          : powerOn
           ? `<span class="badge ok"><svg class="icon"><use href="#i-monitor"/></svg>主机已开机</span>`
           : `<span class="badge"><svg class="icon"><use href="#i-monitor"/></svg>主机已关机</span>`)
       : `<span class="badge warn">状态获取失败</span>`;
@@ -855,7 +858,9 @@ function badgesHTML(item) {
     if (status.pE === true) out.push(`<span class="badge err">WiFi 密码错误</span>`);
     if (status.wP === false) out.push(`<span class="badge warn">未配网</span>`);
     if (item.deviceState) {
-      out.push(state.pW === true
+      out.push(typeof state.pW !== "boolean"
+        ? `<span class="badge warn"><svg class="icon"><use href="#i-monitor"/></svg>电源状态未知</span>`
+        : state.pW === true
         ? `<span class="badge ok"><svg class="icon"><use href="#i-monitor"/></svg>主机已开机</span>`
         : `<span class="badge"><svg class="icon"><use href="#i-monitor"/></svg>主机已关机</span>`);
       if (typeof state.tP === "number") {
