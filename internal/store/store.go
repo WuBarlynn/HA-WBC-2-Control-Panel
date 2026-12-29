@@ -947,18 +947,19 @@ func (s *Store) TouchAPITokenUsage(id string) {
 		if every <= 0 {
 			every = 5 * time.Minute
 		}
-		go s.usageLoop(every)
+		stop := s.stopUsage
+		go s.usageLoop(every, stop)
 	})
 }
 
-func (s *Store) usageLoop(every time.Duration) {
+func (s *Store) usageLoop(every time.Duration, stop <-chan struct{}) {
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
 			_ = s.FlushAPITokenUsage()
-		case <-s.stopUsage:
+		case <-stop:
 			return
 		}
 	}
