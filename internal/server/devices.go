@@ -468,26 +468,33 @@ func (s *Server) opFactoryReset(w http.ResponseWriter, r *http.Request, dev stor
 // ---- 仪表盘聚合 ----
 
 type overviewItem struct {
-	Device      publicDevice   `json:"device"`
-	Online      bool           `json:"online"`
-	Status      map[string]any `json:"status,omitempty"`
-	Info        map[string]any `json:"info,omitempty"`
-	DeviceState map[string]any `json:"deviceState,omitempty"`
-	Error       string         `json:"error,omitempty"`
+	Device       publicDevice   `json:"device"`
+	Online       bool           `json:"online"`
+	Status       map[string]any `json:"status,omitempty"`
+	Info         map[string]any `json:"info,omitempty"`
+	DeviceState  map[string]any `json:"deviceState,omitempty"`
+	Error        string         `json:"error,omitempty"`
+	Stale        bool           `json:"stale,omitempty"`
+	ObservedAt   time.Time      `json:"observedAt,omitzero"`
+	Reachability string         `json:"reachability,omitempty"`
 }
 
 // handleOverview 并发抓取全部设备的连接状态与详细信息。
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
-	raw := s.devices.Overview(r.Context())
+	force := r.URL.Query().Get("refresh") == "1"
+	raw := s.devices.OverviewForce(r.Context(), force)
 	items := make([]overviewItem, 0, len(raw))
 	for _, it := range raw {
 		items = append(items, overviewItem{
-			Device:      toPublic(it.Device),
-			Online:      it.Online,
-			Status:      it.Status,
-			Info:        it.Info,
-			DeviceState: it.DeviceState,
-			Error:       it.Error,
+			Device:       toPublic(it.Device),
+			Online:       it.Online,
+			Status:       it.Status,
+			Info:         it.Info,
+			DeviceState:  it.DeviceState,
+			Error:        it.Error,
+			Stale:        it.Stale,
+			ObservedAt:   it.ObservedAt,
+			Reachability: it.Reachability,
 		})
 	}
 	ok(w, items)

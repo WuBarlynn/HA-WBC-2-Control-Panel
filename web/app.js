@@ -7,6 +7,10 @@ const S = {
   overview: [],
   currentId: null,      // 当前抽屉中的设备
   pollTimer: null,
+  pollAbort: null,
+  pollSeq: 0,
+  pollInflight: false,
+  pollPending: false,
   progressTimer: null,  // 固件升级进度轮询
   authMode: "login",    // login | setup
   cardHTML: new Map(),  // 设备卡片渲染快照,用于差量更新
@@ -85,6 +89,7 @@ function pkErrMsg(e) {
 // ---------- API ----------
 async function api(path, opts = {}) {
   const init = { method: opts.method || "GET", headers: {} };
+  if (opts.signal) init.signal = opts.signal;
   if (S.token) init.headers["Authorization"] = "Bearer " + S.token;
   if (opts.body !== undefined) {
     init.headers["Content-Type"] = "application/json";
@@ -94,6 +99,7 @@ async function api(path, opts = {}) {
   try {
     resp = await fetch(path, init);
   } catch (e) {
+    if (e && e.name === "AbortError") throw e;
     throw new Error("无法连接控制台服务");
   }
   let data = null;
@@ -310,6 +316,8 @@ $("#auth-form").addEventListener("submit", async (e) => {
 $("#btn-logout").addEventListener("click", async () => {
   try { await api("/api/logout", { method: "POST", keepSession: true }); } catch (e) { /* 忽略 */ }
   setToken("");
+  S.pollSeq++;
+  stopPolling();
   showAuth("login");
 });
 
@@ -701,34 +709,77 @@ async function loadAPITokenList() {
 // ---------- 总览轮询 ----------
 function startPolling() {
   stopPolling();
-  S.pollTimer = setInterval(() => refreshOverview(false), 5000);
+  scheduleNextPoll(0);
 }
 function stopPolling() {
-  if (S.pollTimer) { clearInterval(S.pollTimer); S.pollTimer = null; }
+  if (S.pollTimer) { clearTimeout(S.pollTimer); S.pollTimer = null; }
+  if (S.pollAbort) { S.pollAbort.abort(); S.pollAbort = null; }
+  S.pollInflight = false;
+  S.pollPending = false;
+}
+function scheduleNextPoll(delay) {
+  if (S.pollTimer) { clearTimeout(S.pollTimer); S.pollTimer = null; }
+  S.pollTimer = setTimeout(() => {
+    S.pollTimer = null;
+    if (document.hidden) return;
+    refreshOverview(false);
+  }, delay);
 }
 
-async function refreshOverview(showLoading) {
+async function refreshOverview(showLoading, force) {
+  if (S.pollInflight) {
+    S.pollPending = true;
+    return;
+  }
   if (showLoading) {
     $("#device-grid").innerHTML = `
       <div class="skeleton" style="height:220px"></div>
       <div class="skeleton" style="height:220px"></div>
       <div class="skeleton" style="height:220px"></div>`;
   }
+  const seq = ++S.pollSeq;
+  const ac = new AbortController();
+  S.pollAbort = ac;
+  S.pollInflight = true;
   try {
-    S.overview = await api("/api/overview");
+    const path = force ? "/api/overview?refresh=1" : "/api/overview";
+    const data = await api(path, { signal: ac.signal });
+    if (seq !== S.pollSeq) return;
+    S.overview = data;
   } catch (err) {
+    if (err && err.name === "AbortError") return;
+    if (seq !== S.pollSeq) return;
     if (showLoading) $("#device-grid").innerHTML = "";
     toast(err.message, "error");
     return;
+  } finally {
+    if (seq === S.pollSeq) {
+      S.pollInflight = false;
+      S.pollAbort = null;
+    }
   }
+  if (seq !== S.pollSeq) return;
   renderGrid();
   if (S.currentId) {
     const item = S.overview.find((x) => x.device.id === S.currentId);
     if (item) updateDrawerLive(item);
   }
+  if (S.pollPending) {
+    S.pollPending = false;
+    refreshOverview(false, true);
+    return;
+  }
+  if (!document.hidden && S.token) scheduleNextPoll(5000);
 }
 
-$("#btn-refresh").addEventListener("click", (e) => withBusy(e.currentTarget, () => refreshOverview(false)));
+$("#btn-refresh").addEventListener("click", (e) => withBusy(e.currentTarget, () => refreshOverview(false, true)));
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    if (S.pollTimer) { clearTimeout(S.pollTimer); S.pollTimer = null; }
+    return;
+  }
+  if (S.token) refreshOverview(false, true);
+});
 
 // ---------- 仪表盘渲染 ----------
 function cardInnerHTML(item) {
@@ -737,7 +788,9 @@ function cardInnerHTML(item) {
   const state = item.deviceState || {};
   const powerKnown = typeof state.pW === "boolean";
   const powerOn = state.pW === true;
-  const powerBadge = !item.online
+  const powerBadge = item.reachability === "unknown"
+    ? `<span class="badge warn">状态未知</span>`
+    : !item.online
     ? `<span class="badge">离线</span>`
     : item.deviceState
       ? (!powerKnown
@@ -753,9 +806,10 @@ function cardInnerHTML(item) {
           <b>${esc(d.name)}</b>
           <span>${esc(d.addr)}</span>
         </div>
-        <span class="dot ${item.online ? "on" : "off"}" title="${item.online ? "在线" : "离线"}"></span>
+        <span class="dot ${item.online ? "on" : "off"}" title="${item.reachability === "unknown" ? "未知" : item.online ? "在线" : "离线"}"></span>
       </div>
       <div class="card-body">
+        ${item.observedAt ? `<div class="card-row"><span class="k">上次成功</span><span class="v">${esc(fmtTime(item.observedAt) || "未知")}</span></div>` : ""}
         <div class="card-rows">
           <div class="card-row"><span class="k"><svg class="icon"><use href="#i-monitor"/></svg>电源状态</span><span class="v">${powerBadge}</span></div>
           <div class="card-row"><span class="k"><svg class="icon"><use href="#i-thermometer"/></svg>设备温度</span><span class="v">${typeof state.tP === "number" ? esc(state.tP) + " °C" : "-"}</span></div>

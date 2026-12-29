@@ -4,6 +4,7 @@ import (
 	"context"
 	"sort"
 	"sync"
+	"time"
 
 	"ha-wbc-console/internal/store"
 )
@@ -50,35 +51,64 @@ func ParseState(raw map[string]any) ParsedState {
 
 // OverviewItem 是总览中的一台设备。字段名保持原 HTTP 契约。
 type OverviewItem struct {
-	Device      store.Device
-	Online      bool
-	Status      map[string]any
-	Info        map[string]any
-	DeviceState map[string]any
-	Error       string
+	Device       store.Device
+	Online       bool
+	Status       map[string]any
+	Info         map[string]any
+	DeviceState  map[string]any
+	Error        string
+	Stale        bool
+	ObservedAt   time.Time
+	Reachability string
 }
 
-// ConnectStatus 读取连接状态。
-func (s *Service) ConnectStatus(ctx context.Context, id string) (map[string]any, error) {
+func (s *Service) cachedConnect(ctx context.Context, id string, force bool) (map[string]any, error) {
 	dev, _, err := s.load(id)
 	if err != nil {
 		return nil, err
 	}
-	return s.wbc.GetConnectStatus(ctx, dev.Addr)
+	val, err, _ := s.mergedRead(ctx, id, "status", connectTTL, force, func(ctx context.Context) (map[string]any, error) {
+		return s.wbc.GetConnectStatus(ctx, dev.Addr)
+	})
+	return val, err
+}
+
+func (s *Service) cachedInfo(ctx context.Context, id string, force bool) (map[string]any, error) {
+	val, err, _ := s.mergedRead(ctx, id, "info", infoTTL, force, func(ctx context.Context) (map[string]any, error) {
+		return s.callRead(ctx, id, func(dev store.Device, token string) (map[string]any, error) {
+			return s.wbc.GetDeviceInfo(ctx, dev.Addr, token)
+		})
+	})
+	return val, err
+}
+
+func (s *Service) cachedState(ctx context.Context, id string, force bool) (map[string]any, error) {
+	val, err, _ := s.mergedRead(ctx, id, "state", stateTTL, force, func(ctx context.Context) (map[string]any, error) {
+		return s.callRead(ctx, id, func(dev store.Device, token string) (map[string]any, error) {
+			return s.wbc.GetDeviceState(ctx, dev.Addr, token)
+		})
+	})
+	return val, err
+}
+
+// ConnectStatus 读取连接状态。
+func (s *Service) ConnectStatus(ctx context.Context, id string) (map[string]any, error) {
+	return s.cachedConnect(ctx, id, true)
 }
 
 // Info 读取设备资料。
 func (s *Service) Info(ctx context.Context, id string) (map[string]any, error) {
-	return s.callRead(ctx, id, func(dev store.Device, token string) (map[string]any, error) {
-		return s.wbc.GetDeviceInfo(ctx, dev.Addr, token)
-	})
+	return s.cachedInfo(ctx, id, true)
 }
 
 // DeviceState 读取主机状态。
 func (s *Service) DeviceState(ctx context.Context, id string) (map[string]any, error) {
-	return s.callRead(ctx, id, func(dev store.Device, token string) (map[string]any, error) {
-		return s.wbc.GetDeviceState(ctx, dev.Addr, token)
-	})
+	return s.cachedState(ctx, id, true)
+}
+
+// CachedState 供总览与 HomeKit 共享的状态读取。
+func (s *Service) CachedState(ctx context.Context, id string) (map[string]any, error) {
+	return s.cachedState(ctx, id, false)
 }
 
 // ParsedDeviceState 读取并解析状态。
@@ -102,41 +132,103 @@ func (s *Service) TestLogin(ctx context.Context, id string) (map[string]any, err
 	return status, nil
 }
 
-// Overview 并发读取全部设备。C 阶段保持原并发模型,D 再加缓存与预算。
+// Overview 在预算内读取全部设备。未探测设备标记未知,下轮优先。
 func (s *Service) Overview(ctx context.Context) []OverviewItem {
+	return s.OverviewForce(ctx, false)
+}
+
+// OverviewForce 读取总览。force 为真时绕过缓存。
+func (s *Service) OverviewForce(ctx context.Context, force bool) []OverviewItem {
 	devs := s.store.Devices()
-	items := make([]OverviewItem, len(devs))
-	var wg sync.WaitGroup
-	for i, dev := range devs {
-		wg.Add(1)
-		go func(i int, dev store.Device) {
-			defer wg.Done()
-			items[i] = s.overviewOne(ctx, dev)
-		}(i, dev)
-	}
-	wg.Wait()
-	sort.SliceStable(items, func(a, b int) bool {
-		return items[a].Device.CreatedAt.Before(items[b].Device.CreatedAt)
+	sort.SliceStable(devs, func(a, b int) bool {
+		return devs[a].CreatedAt.Before(devs[b].CreatedAt)
 	})
+	order := s.prioritize(devs)
+	items := make([]OverviewItem, len(devs))
+	index := map[string]int{}
+	for i, dev := range devs {
+		index[dev.ID] = i
+		items[i] = OverviewItem{Device: dev, Reachability: "unknown", Error: "尚未探测"}
+	}
+
+	budget := s.overviewWait
+	if budget <= 0 {
+		budget = overviewBudget
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	for _, dev := range order {
+		wg.Add(1)
+		go func(dev store.Device) {
+			defer wg.Done()
+			item := s.overviewOne(ctx, dev, force)
+			items[index[dev.ID]] = item
+		}(dev)
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		<-done
+	}
 	return items
 }
 
-func (s *Service) overviewOne(ctx context.Context, dev store.Device) OverviewItem {
+func (s *Service) prioritize(devs []store.Device) []store.Device {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.initRuntime()
+	var first, rest []store.Device
+	for _, d := range devs {
+		if s.unprobed[d.ID] {
+			first = append(first, d)
+		} else {
+			rest = append(rest, d)
+		}
+	}
+	return append(first, rest...)
+}
+
+func (s *Service) overviewOne(ctx context.Context, dev store.Device, force bool) OverviewItem {
 	item := OverviewItem{Device: dev}
-	status, err := s.wbc.GetConnectStatus(ctx, dev.Addr)
+	if ctx.Err() != nil {
+		s.markUnprobed(dev.ID, true)
+		item.Reachability = "unknown"
+		item.Error = "总览超时,尚未探测"
+		return item
+	}
+	status, err := s.cachedConnect(ctx, dev.ID, force)
 	if err != nil {
+		if ctx.Err() != nil {
+			s.markUnprobed(dev.ID, true)
+			item.Reachability = "unknown"
+			item.Error = "总览超时,尚未探测"
+			return item
+		}
+		s.markUnprobed(dev.ID, false)
+		item.Online = false
+		item.Reachability = "offline"
 		item.Error = "设备离线或无法连接"
 		return item
 	}
+	s.markUnprobed(dev.ID, false)
 	item.Online = true
+	item.Reachability = "online"
 	item.Status = status
-	info, err := s.Info(ctx, dev.ID)
+	item.ObservedAt = s.clock()
+	info, err := s.cachedInfo(ctx, dev.ID, force)
 	if err != nil {
 		item.Error = err.Error()
 	} else {
 		item.Info = info
 	}
-	state, err := s.DeviceState(ctx, dev.ID)
+	state, err := s.cachedState(ctx, dev.ID, force)
 	if err != nil {
 		if item.Error == "" {
 			item.Error = err.Error()
@@ -145,6 +237,17 @@ func (s *Service) overviewOne(ctx context.Context, dev store.Device) OverviewIte
 		item.DeviceState = state
 	}
 	return item
+}
+
+func (s *Service) markUnprobed(id string, v bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.initRuntime()
+	if v {
+		s.unprobed[id] = true
+	} else {
+		delete(s.unprobed, id)
+	}
 }
 
 // UpdateProgress 读取固件进度。
