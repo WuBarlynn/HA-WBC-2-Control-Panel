@@ -90,7 +90,13 @@ func (s *Server) runDeviceSSH(dev store.Device, action sshwin.Action) error {
 	}
 	res, err := sshwin.Run(sshConfigFromDevice(dev), action)
 	if res.HostKey != "" && res.HostKey != dev.SSHHostKey {
-		s.store.SetDeviceSSHHostKey(dev.ID, res.HostKey)
+		if saveErr := s.store.SetDeviceSSHHostKey(dev.ID, res.HostKey); saveErr != nil {
+			log.Printf("[ssh] 主机指纹未保存 device=%s", dev.ID)
+			if err == nil {
+				return errors.New("SSH 已执行,但主机指纹未保存")
+			}
+			return fmt.Errorf("%v; 主机指纹未保存", err)
+		}
 	}
 	return err
 }
@@ -150,21 +156,18 @@ func (s *Server) handleAddDevice(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	dev, err := s.store.AddDevice(strings.TrimSpace(body.Name), body.Addr, body.Password)
-	if err != nil {
-		fail(w, http.StatusConflict, err.Error())
-		return
-	}
-	if strings.TrimSpace(body.HostAddr) != "" || strings.TrimSpace(body.SSHUser) != "" {
-		dev, err = s.store.UpdateDeviceSSH(dev.ID, store.DeviceSSH{
+	var ssh *store.DeviceSSH
+	if strings.TrimSpace(body.HostAddr) != "" || strings.TrimSpace(body.SSHUser) != "" || strings.TrimSpace(body.SSHPassword) != "" {
+		ssh = &store.DeviceSSH{
 			HostAddr: body.HostAddr,
 			User:     body.SSHUser,
 			Password: body.SSHPassword,
-		})
-		if err != nil {
-			fail(w, http.StatusInternalServerError, err.Error())
-			return
 		}
+	}
+	dev, err := s.store.AddDeviceWithSSH(strings.TrimSpace(body.Name), body.Addr, body.Password, ssh)
+	if err != nil {
+		writeStoreError(w, err)
+		return
 	}
 	s.syncHomeKit()
 	ok(w, toPublic(dev))
@@ -191,22 +194,14 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	dev, err := s.store.UpdateDevice(r.PathValue("id"), strings.TrimSpace(body.Name), body.Addr, body.Password)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			fail(w, http.StatusNotFound, err.Error())
-			return
-		}
-		fail(w, http.StatusConflict, err.Error())
-		return
-	}
-	dev, err = s.store.UpdateDeviceSSH(dev.ID, store.DeviceSSH{
+	ssh := store.DeviceSSH{
 		HostAddr: body.HostAddr,
 		User:     body.SSHUser,
 		Password: body.SSHPassword,
-	})
+	}
+	dev, err := s.store.UpdateDeviceWithSSH(r.PathValue("id"), strings.TrimSpace(body.Name), body.Addr, body.Password, &ssh)
 	if err != nil {
-		fail(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	s.syncHomeKit()
@@ -215,7 +210,7 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.DeleteDevice(r.PathValue("id")); err != nil {
-		fail(w, http.StatusNotFound, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	s.syncHomeKit()
@@ -250,7 +245,9 @@ func (s *Server) handleTestDevice(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	s.store.SetDeviceToken(dev.ID, token)
+	if err := s.store.SetDeviceToken(dev.ID, token); err != nil {
+		log.Printf("[device] 登录成功但令牌未保存 device=%s", dev.ID)
+	}
 	ok(w, map[string]any{"status": status, "loginOk": true})
 }
 
@@ -276,7 +273,9 @@ func (s *Server) deviceCall(dev store.Device, fn func(token string) (map[string]
 		if err != nil {
 			return nil, err
 		}
-		s.store.SetDeviceToken(dev.ID, t)
+		if saveErr := s.store.SetDeviceToken(dev.ID, t); saveErr != nil {
+			log.Printf("[device] 登录成功但令牌未保存 device=%s", dev.ID)
+		}
 		token = t
 	}
 	res, err := fn(token)
@@ -287,7 +286,9 @@ func (s *Server) deviceCall(dev store.Device, fn func(token string) (map[string]
 		if loginErr != nil {
 			return nil, loginErr
 		}
-		s.store.SetDeviceToken(dev.ID, t)
+		if saveErr := s.store.SetDeviceToken(dev.ID, t); saveErr != nil {
+			log.Printf("[device] 登录成功但令牌未保存 device=%s", dev.ID)
+		}
 		return fn(t)
 	}
 	return res, err
@@ -431,7 +432,9 @@ func (s *Server) opAutoStart(w http.ResponseWriter, r *http.Request, dev store.D
 		proxyErr(w, err)
 		return
 	}
-	s.store.SetDeviceFlag(dev.ID, "autoStart", state)
+	if err := s.store.SetDeviceFlag(dev.ID, "autoStart", state); err != nil {
+		log.Printf("[device] 命令已执行但本地缓存未保存 device=%s flag=autoStart", dev.ID)
+	}
 	ok(w, nil)
 }
 
@@ -447,7 +450,9 @@ func (s *Server) opChildLock(w http.ResponseWriter, r *http.Request, dev store.D
 		proxyErr(w, err)
 		return
 	}
-	s.store.SetDeviceFlag(dev.ID, "childLock", state)
+	if err := s.store.SetDeviceFlag(dev.ID, "childLock", state); err != nil {
+		log.Printf("[device] 命令已执行但本地缓存未保存 device=%s flag=childLock", dev.ID)
+	}
 	ok(w, nil)
 }
 
@@ -535,7 +540,9 @@ func (s *Server) opFactoryReset(w http.ResponseWriter, r *http.Request, dev stor
 		proxyErr(w, err)
 		return
 	}
-	s.store.SetDeviceToken(dev.ID, "")
+	if err := s.store.SetDeviceToken(dev.ID, ""); err != nil {
+		log.Printf("[device] 出厂重置已执行但本地令牌未清除 device=%s", dev.ID)
+	}
 	ok(w, map[string]any{"message": "设备已恢复出厂设置"})
 }
 

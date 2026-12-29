@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"log"
 	"net/http"
 	"time"
@@ -148,7 +147,7 @@ func (s *Server) handleCreateAPIToken(w http.ResponseWriter, r *http.Request) {
 	}
 	rec, plain, err := s.store.CreateAPIToken(body.Name, body.Scopes)
 	if err != nil {
-		fail(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	log.Printf("API Token 已创建 id=%s name=%q scopes=%v", rec.ID, rec.Name, rec.Scopes)
@@ -162,11 +161,7 @@ func (s *Server) handleCreateAPIToken(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteAPIToken(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if err := s.store.DeleteAPIToken(id); err != nil {
-		if errors.Is(err, store.ErrAPITokenNotFound) {
-			fail(w, http.StatusNotFound, err.Error())
-			return
-		}
-		fail(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	log.Printf("API Token 已吊销 id=%s", id)

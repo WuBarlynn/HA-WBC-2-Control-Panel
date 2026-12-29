@@ -656,7 +656,7 @@ func (m *Manager) deviceCall(id string, fn func(store.Device, string) (map[strin
 		if err != nil {
 			return nil, err
 		}
-		m.store.SetDeviceToken(id, newToken)
+		_ = m.store.SetDeviceToken(id, newToken)
 		token = newToken
 	}
 	result, err := fn(dev, token)
@@ -666,7 +666,7 @@ func (m *Manager) deviceCall(id string, fn func(store.Device, string) (map[strin
 		if loginErr != nil {
 			return nil, loginErr
 		}
-		m.store.SetDeviceToken(id, newToken)
+		_ = m.store.SetDeviceToken(id, newToken)
 		return fn(dev, newToken)
 	}
 	return result, err
@@ -704,7 +704,12 @@ func (m *Manager) setPower(id string, on bool) error {
 				HostKey:    dev.SSHHostKey,
 			}, sshwin.ActionShutdown)
 			if res.HostKey != "" && res.HostKey != dev.SSHHostKey {
-				m.store.SetDeviceSSHHostKey(id, res.HostKey)
+				if saveErr := m.store.SetDeviceSSHHostKey(id, res.HostKey); saveErr != nil {
+					log.Printf("[homekit] 主机指纹未保存 device=%s", id)
+					if err == nil {
+						return saveErr
+					}
+				}
 			}
 			return err
 		}
@@ -720,7 +725,7 @@ func (m *Manager) setAutoStart(id string, on bool) error {
 		return m.wbc.SetAutoStartState(dev.Addr, token, on)
 	})
 	if err == nil {
-		m.store.SetDeviceFlag(id, "autoStart", on)
+		_ = m.store.SetDeviceFlag(id, "autoStart", on)
 	}
 	return err
 }
@@ -730,7 +735,7 @@ func (m *Manager) setChildLock(id string, on bool) error {
 		return m.wbc.SetChildLockState(dev.Addr, token, on)
 	})
 	if err == nil {
-		m.store.SetDeviceFlag(id, "childLock", on)
+		_ = m.store.SetDeviceFlag(id, "childLock", on)
 	}
 	return err
 }

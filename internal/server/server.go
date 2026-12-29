@@ -10,11 +10,21 @@ import (
 	"strings"
 	"time"
 
+	"net"
+
 	"ha-wbc-console/internal/homekit"
 	"ha-wbc-console/internal/store"
 	"ha-wbc-console/internal/wbc"
 	"ha-wbc-console/internal/webauthn"
 )
+
+// HomeKitBridge 是 HTTP 层通知桥接所需的最小接口。
+type HomeKitBridge interface {
+	SyncDevices() error
+	Status() homekit.Status
+	Configure(cfg store.HomeKitConfig, preferredIP net.IP) error
+	ResetPairings(preferredIP net.IP) error
+}
 
 // Server 控制台 HTTP 服务。
 type Server struct {
@@ -22,12 +32,12 @@ type Server struct {
 	wbc        *wbc.Client
 	sessions   *sessions
 	challenges *webauthn.Challenges
-	homekit    *homekit.Manager
+	homekit    HomeKitBridge
 	mux        *http.ServeMux
 }
 
 // New 创建服务并注册路由,webFS 为前端静态资源根(已定位到 web 目录)。
-func New(st *store.Store, webFS fs.FS, hk *homekit.Manager) *Server {
+func New(st *store.Store, webFS fs.FS, hk HomeKitBridge) *Server {
 	s := &Server{
 		store:      st,
 		wbc:        wbc.New(),
@@ -139,6 +149,21 @@ func fail(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]any{"ok": false, "error": msg})
 }
 
+func writeStoreError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrAPITokenNotFound), errors.Is(err, store.ErrPasskeyNotFound):
+		fail(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, store.ErrDuplicateAddr):
+		fail(w, http.StatusConflict, err.Error())
+	case errors.Is(err, store.ErrAlreadySetup), errors.Is(err, store.ErrNotInitialized):
+		fail(w, http.StatusConflict, err.Error())
+	case errors.Is(err, store.ErrPersist):
+		fail(w, http.StatusInternalServerError, "保存配置失败")
+	default:
+		fail(w, http.StatusInternalServerError, "保存配置失败")
+	}
+}
+
 // readBody 解析 JSON 请求体。
 func readBody(r *http.Request, v any) error {
 	defer r.Body.Close()
@@ -182,7 +207,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.SetupAdmin(body.Password); err != nil {
-		fail(w, http.StatusConflict, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	log.Printf("管理员密码已初始化")
@@ -235,7 +260,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusUnauthorized, "原密码错误")
 			return
 		}
-		fail(w, http.StatusInternalServerError, err.Error())
+		writeStoreError(w, err)
 		return
 	}
 	ok(w, nil)
