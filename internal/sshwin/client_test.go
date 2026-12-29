@@ -82,9 +82,23 @@ func TestRunUsesHardcodedCommands(t *testing.T) {
 	}
 }
 
-func TestRunUsesDefaultPrivateKeyWithoutPassword(t *testing.T) {
+func isolateHome(t *testing.T) string {
+	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	got, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != home {
+		t.Fatalf("os.UserHomeDir() = %q, want temp dir %q", got, home)
+	}
+	return home
+}
+
+func TestRunUsesDefaultPrivateKeyWithoutPassword(t *testing.T) {
+	home := isolateHome(t)
 	pub := writeHomePrivateKey(t, home)
 
 	srv := startMockSSHWithKey(t, "winuser", pub)
@@ -100,6 +114,52 @@ func TestRunUsesDefaultPrivateKeyWithoutPassword(t *testing.T) {
 	got := srv.Commands()
 	if len(got) != 1 || got[0] != cmdTest {
 		t.Fatalf("unexpected commands: %#v", got)
+	}
+}
+
+func TestHasAuthWithoutKeysUsesInjectedEmptyPaths(t *testing.T) {
+	isolateHome(t)
+	restore := SetDefaultKeyPathProvider(func() []string { return nil })
+	t.Cleanup(restore)
+	if HasAuth("", "") {
+		t.Fatal("expected no auth when injected key paths are empty")
+	}
+	if DefaultPrivateKey() != "" {
+		t.Fatal("expected empty default private key")
+	}
+}
+
+func TestDefaultKeyPathsIncludeHomeAndRoot(t *testing.T) {
+	home := isolateHome(t)
+	paths := defaultKeyPaths()
+	wantHome := []string{
+		filepath.Join(home, ".ssh", "id_ed25519"),
+		filepath.Join(home, ".ssh", "id_rsa"),
+		filepath.Join(home, ".ssh", "id_ecdsa"),
+	}
+	for _, want := range wantHome {
+		found := false
+		for _, got := range paths {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("defaultKeyPaths missing %q in %#v", want, paths)
+		}
+	}
+	for _, want := range []string{"/root/.ssh/id_ed25519", "/root/.ssh/id_rsa", "/root/.ssh/id_ecdsa"} {
+		found := false
+		for _, got := range paths {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("production defaultKeyPaths missing %q", want)
+		}
 	}
 }
 
