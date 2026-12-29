@@ -2,7 +2,7 @@
 
 一个使用 Go 编写的 HA-WBC-2 局域网开机卡集中控制面板。程序以单个二进制运行，内嵌响应式中文 Web 页面，无数据库和前端构建依赖，适合部署在电脑、NAS、软路由或家庭服务器上。
 
-> 当前构建版本：`1.4.0`
+> 当前构建版本：`1.5.0`
 >
 > 原作者/项目维护者：**WuBarlynn**。复制、修改、分发或二次开发时，必须保留原作者版权声明和 MIT 许可证，并注明本项目来源。
 
@@ -43,7 +43,7 @@
 
 ## 工作方式
 
-浏览器只与控制面板通信，不直接接触开机卡密码、设备令牌或主机 SSH。后端根据已保存的 WiFi 密码登录设备并取得 `tK`，随后使用 `Authorization: Bearer <tK>` 调用设备 API。令牌失效时，后端会重新登录并重试一次。
+浏览器只与控制面板通信，不直接接触开机卡密码、设备令牌或主机 SSH。后端根据已保存的 WiFi 密码登录设备并取得 `tK`，随后使用 `Authorization: Bearer <tK>` 调用设备 API。只有设备明确返回令牌失效时，后端才会重新登录并最多重试一次；超时或结果未知的写操作不会自动重发。
 
 若为设备配置了 Windows 主机地址和 SSH 用户名，关机改由运行控制台的本机（通常是局域网路由器）向该主机发起 SSH，并且只执行程序内写死的命令。已配置公钥登录时，控制台会使用本机默认 SSH 私钥，不必再填写 Windows 密码。浏览器只调用控制台接口，不能提交 SSH 命令，也不能直接向主机发起 SSH 请求。
 
@@ -55,39 +55,38 @@ Go HTTP Server
    ├── 管理员认证 / Passkey / API Token
    ├── JSON 文件存储
    ├── HomeKit Bridge ── mDNS / HAP ── Apple 家庭 / Siri
-   └── HA-WBC-2 API Client
-          │  设备 Bearer tK
-          ▼
-      HA-WBC-2 设备
+   └── device.Service
+          ├── HA-WBC-2 API Client ── 设备 Bearer tK
+          └── sshwin 固定 SSH 动作 ── Windows 主机
 ```
 
 ## 快速开始
 
 ### 使用预编译程序
 
-从项目 Release 或本地 `dist/` 目录下载对应平台的 `1.4.0` 二进制：
+从项目 Release 或本地 `dist/` 目录下载对应平台的 `1.5.0` 二进制：
 
 | 平台 | 文件名 |
 | --- | --- |
-| Linux x86-64 | `ha-wbc-console_1.4.0_linux_amd64` |
-| Linux ARM64 | `ha-wbc-console_1.4.0_linux_arm64` |
-| macOS Intel | `ha-wbc-console_1.4.0_darwin_amd64` |
-| macOS Apple Silicon | `ha-wbc-console_1.4.0_darwin_arm64` |
-| Windows x86-64 | `ha-wbc-console_1.4.0_windows_amd64.exe` |
-| Windows ARM64 | `ha-wbc-console_1.4.0_windows_arm64.exe` |
-| Windows 32 位 | `ha-wbc-console_1.4.0_windows_386.exe` |
+| Linux x86-64 | `ha-wbc-console_1.5.0_linux_amd64` |
+| Linux ARM64 | `ha-wbc-console_1.5.0_linux_arm64` |
+| macOS Intel | `ha-wbc-console_1.5.0_darwin_amd64` |
+| macOS Apple Silicon | `ha-wbc-console_1.5.0_darwin_arm64` |
+| Windows x86-64 | `ha-wbc-console_1.5.0_windows_amd64.exe` |
+| Windows ARM64 | `ha-wbc-console_1.5.0_windows_arm64.exe` |
+| Windows 32 位 | `ha-wbc-console_1.5.0_windows_386.exe` |
 
 Linux/macOS：
 
 ```bash
-chmod +x ha-wbc-console_1.4.0_linux_amd64
-./ha-wbc-console_1.4.0_linux_amd64
+chmod +x ha-wbc-console_1.5.0_linux_amd64
+./ha-wbc-console_1.5.0_linux_amd64
 ```
 
 Windows：
 
 ```powershell
-.\ha-wbc-console_1.4.0_windows_amd64.exe
+.\ha-wbc-console_1.5.0_windows_amd64.exe
 ```
 
 打开 `http://127.0.0.1:8088`。首次运行时设置管理员密码，然后添加开机卡的名称、局域网地址和设备所连 WiFi 的密码。
@@ -173,7 +172,7 @@ HomeKit 使用局域网发现与本地加密通信。运行控制台的主机与
 | --- | --- |
 | 用途 | 自动化读总览、开关机等；人类仍用密码 / Passkey 登录管理界面 |
 | 创建入口 | 登录后 → **系统设置 → API Token（助手 / 自动化）** |
-| 默认权限 | `read` + `power`（可读 overview/devices 等；可调 power/restart/autostart/childlock/force-shutdown） |
+| 默认权限 | `read` + `power`（可读 overview/devices 等；可调 power/restart/autostart/childlock/force-shutdown/sleep/safe-shutdown） |
 | 不能做的事 | 用 API Token **不能**管理 Token、改密、Passkey、HomeKit，也不能做设备 CRUD / 配网 / 固件 / 出厂等管理操作（这些仅人类会话） |
 | 传递方式 | `Authorization: Bearer <token>`（前缀 `wbc_`） |
 | 存储 | 明文只在创建响应出现一次；`ha-wbc-data.json` 仅存 SHA-256 哈希 |
@@ -204,7 +203,7 @@ go build -o ha-wbc-console .
 构建全部支持平台：
 
 ```bash
-VERSION=1.4.0 ./build.sh
+VERSION=1.5.0 ./build.sh
 ```
 
 输出位于 `dist/`，目标平台包括 Linux、macOS 和 Windows 的 amd64/arm64，以及 Windows 386。
@@ -221,6 +220,7 @@ VERSION=1.4.0 ./build.sh
 │   ├── server/                     # 控制台 API、认证、API Token、设备代理、Passkey 与 HomeKit 配置路由
 │   ├── store/                      # JSON 持久化、密码哈希及 HomeKit 协议键值存储
 │   ├── homekit/                    # HAP 桥生命周期、组件映射、mDNS 与状态同步
+│   ├── device/                     # Web 与 HomeKit 共用的设备会话、状态与动作
 │   ├── wbc/                        # HA-WBC-2 HTTP API 客户端
 │   ├── sshwin/                     # 路由器后端发起的 Windows SSH 固定命令
 │   ├── webauthn/                   # WebAuthn 注册和登录验证
@@ -228,7 +228,13 @@ VERSION=1.4.0 ./build.sh
 └── web/
     ├── index.html                  # 单页应用结构
     ├── style.css                   # 响应式主题样式
-    └── app.js                      # 页面状态、轮询与交互逻辑
+    ├── app.js                      # 模块入口、设备表单与动作分发
+    ├── logic.js                    # 可独立测试的状态与轮询决策
+    ├── poll.js                     # 总览轮询与请求生命周期
+    ├── dashboard.js                # 仪表盘差量渲染
+    ├── drawer.js                   # 设备详情抽屉
+    ├── auth.js                     # 登录、初始化与通行密钥
+    └── settings.js                 # 系统设置、HomeKit 与 API Token
 ```
 
 ## 数据与安全
@@ -265,6 +271,7 @@ gofmt -w .
 go test ./...
 go vet ./...
 node --check web/app.js
+node --test tests/web/logic.test.mjs
 ```
 
 ## 上游产品与资料归属

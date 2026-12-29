@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "V*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "构建版本号，留空则使用 1.5.0 或标签版本"
+        required: false
+        default: "1.5.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            raw="${GITHUB_REF_NAME}"
+            ver="${raw#V}"
+            ver="${ver#v}"
+          elif [[ -n "${{ github.event.inputs.version }}" ]]; then
+            ver="${{ github.event.inputs.version }}"
+          else
+            ver="1.5.0"
+          fi
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        run: |
+          go test -count=1 ./...
+          (cd third_party/dnssd && go test ./...)
+
+      - name: Build
+        run: VERSION="${{ steps.version.outputs.version }}" bash build.sh
+        env:
+          CGO_ENABLED: "0"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ha-wbc-console-${{ steps.version.outputs.version }}
+          path: dist/*
+          if-no-files-found: error

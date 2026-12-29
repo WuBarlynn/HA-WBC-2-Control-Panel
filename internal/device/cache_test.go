@@ -66,8 +66,8 @@ func TestD2OverviewBudgetAndConcurrency(t *testing.T) {
 		addrs[i] = servers[i].Listener.Addr().String()
 	}
 	_ = mux
-	_ = peak
-	_ = inflight
+	_ = peak.Load()
+	_ = inflight.Load()
 
 	st := openStore(t)
 	for i, addr := range addrs {
