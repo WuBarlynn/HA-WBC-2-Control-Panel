@@ -74,6 +74,9 @@ func New(st *store.Store, webFS fs.FS, hk *homekit.Manager) *Server {
 	s.mux.Handle("POST /api/devices/{id}/autostart", s.requireScope("power", s.deviceHandler(s.opAutoStart)))
 	s.mux.Handle("POST /api/devices/{id}/childlock", s.requireScope("power", s.deviceHandler(s.opChildLock)))
 	s.mux.Handle("POST /api/devices/{id}/force-shutdown", s.requireScope("power", s.deviceHandler(s.opForceShutdown)))
+	s.mux.Handle("POST /api/devices/{id}/sleep", s.requireScope("power", s.deviceHandler(s.opSleep)))
+	s.mux.Handle("POST /api/devices/{id}/safe-shutdown", s.requireScope("power", s.deviceHandler(s.opSafeShutdown)))
+	s.mux.Handle("POST /api/devices/{id}/ssh-test", s.sessionOnly(s.deviceHandler(s.opSSHTest)))
 
 	// 设备 CRUD / 配网 / 固件 / 出厂 — 仅人类会话
 	s.mux.Handle("POST /api/devices", s.sessionOnly(s.handleAddDevice))

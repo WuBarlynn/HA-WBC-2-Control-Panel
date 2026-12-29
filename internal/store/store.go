@@ -37,9 +37,24 @@ type Device struct {
 	Password string `json:"password"` // 设备 WiFi 密码,用于登录设备
 	Token    string `json:"token,omitempty"`
 	// 设备 API 不提供读取接口,记录最近一次设置的值
-	AutoStart *bool     `json:"autoStart,omitempty"`
-	ChildLock *bool     `json:"childLock,omitempty"`
-	CreatedAt time.Time `json:"createdAt"`
+	AutoStart *bool `json:"autoStart,omitempty"`
+	ChildLock *bool `json:"childLock,omitempty"`
+	// Windows 安全关机:由控制台后端经 SSH 执行写死命令,浏览器不直连主机。
+	HostAddr      string    `json:"hostAddr,omitempty"`
+	SSHUser       string    `json:"sshUser,omitempty"`
+	SSHPassword   string    `json:"sshPassword,omitempty"`
+	SSHPrivateKey string    `json:"sshPrivateKey,omitempty"`
+	SSHHostKey    string    `json:"sshHostKey,omitempty"`
+	CreatedAt     time.Time `json:"createdAt"`
+}
+
+// DeviceSSH 是一台主机的 SSH 关机配置。Password / PrivateKey 为空表示保持原值。
+type DeviceSSH struct {
+	HostAddr      string
+	User          string
+	Password      string
+	PrivateKey    string
+	ClearPassword bool
 }
 
 // Passkey 一条已注册的通行密钥(WebAuthn 凭证)。
@@ -273,6 +288,55 @@ func (s *Store) UpdateDevice(id, name, addr, password string) (Device, error) {
 		return *d, nil
 	}
 	return Device{}, ErrNotFound
+}
+
+// UpdateDeviceSSH 保存主机 SSH 关机配置。主机或用户名变化时清除已记录的主机指纹。
+func (s *Store) UpdateDeviceSSH(id string, cfg DeviceSSH) (Device, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.data.Devices {
+		if d.ID != id {
+			continue
+		}
+		host := strings.TrimSpace(cfg.HostAddr)
+		user := strings.TrimSpace(cfg.User)
+		if d.HostAddr != host || d.SSHUser != user {
+			d.SSHHostKey = ""
+		}
+		d.HostAddr = host
+		d.SSHUser = user
+		if cfg.ClearPassword {
+			d.SSHPassword = ""
+		} else if cfg.Password != "" {
+			d.SSHPassword = cfg.Password
+		}
+		if cfg.PrivateKey != "" {
+			d.SSHPrivateKey = cfg.PrivateKey
+		}
+		if host == "" && user == "" {
+			d.SSHPassword = ""
+			d.SSHPrivateKey = ""
+			d.SSHHostKey = ""
+		}
+		if err := s.save(); err != nil {
+			return Device{}, err
+		}
+		return *d, nil
+	}
+	return Device{}, ErrNotFound
+}
+
+// SetDeviceSSHHostKey 记录首次成功连接时的主机公钥。
+func (s *Store) SetDeviceSSHHostKey(id, hostKey string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.data.Devices {
+		if d.ID == id {
+			d.SSHHostKey = strings.TrimSpace(hostKey)
+			_ = s.save()
+			return
+		}
+	}
 }
 
 // DeleteDevice 删除设备。

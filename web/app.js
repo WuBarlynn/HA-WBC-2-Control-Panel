@@ -765,7 +765,7 @@ function cardInnerHTML(item) {
       </div>
       <div class="card-foot">
         <button class="btn btn-sm btn-success" data-act="power-on" data-id="${d.id}" ${!item.online ? "disabled" : ""}><svg class="icon"><use href="#i-power"/></svg>开机</button>
-        <button class="btn btn-sm" data-act="power-off" data-id="${d.id}" ${!item.online ? "disabled" : ""}><svg class="icon"><use href="#i-power"/></svg>关机</button>
+        <button class="btn btn-sm" data-act="power-off" data-id="${d.id}" ${!item.online && !d.sshReady ? "disabled" : ""}><svg class="icon"><use href="#i-power"/></svg>关机</button>
         <button class="btn btn-sm btn-ghost" data-act="open" data-id="${d.id}">详情</button>
       </div>`;
 }
@@ -905,9 +905,14 @@ function renderDrawer(item) {
       <div class="ctrl-grid">
         <button class="btn btn-success" data-act="power-on" data-id="${d.id}"><svg class="icon"><use href="#i-power"/></svg>开机</button>
         <button class="btn" data-act="power-off" data-id="${d.id}"><svg class="icon"><use href="#i-power"/></svg>关机</button>
+        <button class="btn" data-act="sleep" data-id="${d.id}"><svg class="icon"><use href="#i-moon"/></svg>睡眠</button>
+        <button class="btn" data-act="ssh-test" data-id="${d.id}" ${d.sshReady ? "" : "disabled"}><svg class="icon"><use href="#i-check"/></svg>测试 SSH</button>
         <button class="btn" data-act="dev-restart" data-id="${d.id}"><svg class="icon"><use href="#i-restart"/></svg>重启开机卡</button>
         <button class="btn btn-warn" data-act="force-shutdown" data-id="${d.id}"><svg class="icon"><use href="#i-bolt"/></svg>强制关机</button>
       </div>
+      <p class="note">${d.sshReady
+        ? "关机由路由器向主机发送写死的 Windows 正常关机指令,浏览器不会直连 SSH,也不能传入命令。睡眠仍走开机卡短按电源键。"
+        : "尚未配置主机 SSH 时,关机仍走开机卡短按电源键。可在编辑设备中填写主机地址和自定义用户名;已配置公钥时不必填密码。"}</p>
       <p class="note">强制关机相当于长按主机电源键,可能导致数据丢失</p>
     </div>
 
@@ -1090,6 +1095,21 @@ function deviceModal(dev) {
         <input id="dev-pass" type="password" ${isEdit ? "" : "required"} placeholder="${isEdit ? "留空表示不修改" : "开机卡所连 WiFi 的密码,用于登录设备"}">
         <div class="hint">设备使用所连 WiFi 的密码作为登录凭证</div>
       </div>
+      <div class="field">
+        <label>主机地址</label>
+        <input id="dev-host" placeholder="例如:192.168.123.2" value="${isEdit ? esc(dev.hostAddr || "") : ""}">
+        <div class="hint">Windows 主机的局域网 IP。安全关机由路由器发起,不经过浏览器直连</div>
+      </div>
+      <div class="field">
+        <label>SSH 用户名</label>
+        <input id="dev-ssh-user" maxlength="32" placeholder="例如:windows-user" value="${isEdit ? esc(dev.sshUser || "") : ""}">
+        <div class="hint">可自定义,保存后由路由器使用该用户名登录主机</div>
+      </div>
+      <div class="field">
+        <label>SSH 密码</label>
+        <input id="dev-ssh-pass" type="password" placeholder="${isEdit ? "留空表示不修改;已配置公钥可留空" : "已配置公钥可留空"}">
+        <div class="hint">已配置公钥登录时不必填写。密码仅保存在控制台,不会回传给浏览器。也可留空主机地址以关闭安全关机</div>
+      </div>
       <div class="modal-actions">
         <button type="button" class="btn btn-ghost" id="dev-cancel">取消</button>
         <button type="submit" class="btn btn-primary" id="dev-save">${isEdit ? "保存" : "添加并连接"}</button>
@@ -1102,6 +1122,9 @@ function deviceModal(dev) {
       name: $("#dev-name").value.trim(),
       addr: $("#dev-addr").value.trim(),
       password: $("#dev-pass").value,
+      hostAddr: $("#dev-host").value.trim(),
+      sshUser: $("#dev-ssh-user").value.trim(),
+      sshPassword: $("#dev-ssh-pass").value,
     };
     await withBusy($("#dev-save"), async () => {
       try {
@@ -1157,8 +1180,36 @@ document.addEventListener("click", async (e) => {
       doPower(id, true, el);
       break;
     case "power-off": {
-      const ok = await confirmDialog({ title: "关机确认", text: `确定要关闭「${dev ? dev.name : ""}」的主机吗?`, confirmText: "关机" });
+      const sshReady = !!(dev && dev.sshReady);
+      const ok = await confirmDialog({
+        title: "关机确认",
+        text: sshReady
+          ? `确定通过路由器向「${dev ? dev.name : ""}」发送 Windows 正常关机指令吗?`
+          : `确定要关闭「${dev ? dev.name : ""}」的主机吗?`,
+        confirmText: "关机",
+      });
       if (ok) doPower(id, false, el);
+      break;
+    }
+    case "sleep": {
+      const ok = await confirmDialog({ title: "睡眠确认", text: `将对「${dev ? dev.name : ""}」短按电源键。若系统电源键设为睡眠,主机将进入睡眠。`, confirmText: "睡眠", danger: false });
+      if (!ok) break;
+      await withBusy(el, async () => {
+        try {
+          const res = await api(`/api/devices/${id}/sleep`, { method: "POST" });
+          toast((res && res.message) || "已发送睡眠指令", "success");
+          setTimeout(() => refreshOverview(false), 800);
+        } catch (err) { toast(err.message, "error"); }
+      });
+      break;
+    }
+    case "ssh-test": {
+      await withBusy(el, async () => {
+        try {
+          const res = await api(`/api/devices/${id}/ssh-test`, { method: "POST" });
+          toast((res && res.message) || "SSH 连接正常", "success");
+        } catch (err) { toast(err.message, "error"); }
+      });
       break;
     }
     case "dev-restart": {
