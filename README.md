@@ -2,7 +2,7 @@
 
 一个使用 Go 编写的 HA-WBC-2 局域网开机卡集中控制面板。程序以单个二进制运行，内嵌响应式中文 Web 页面，无数据库和前端构建依赖，适合部署在电脑、NAS、软路由或家庭服务器上。
 
-> 当前构建版本：`1.3.9`
+> 当前构建版本：`1.4.0`
 >
 > 原作者/项目维护者：**WuBarlynn**。复制、修改、分发或二次开发时，必须保留原作者版权声明和 MIT 许可证，并注明本项目来源。
 
@@ -27,6 +27,8 @@
   - 来电自启 `aS`
   - 童锁 `cL`
 - 主机开机、关机及强制关机
+- 可选 Windows 安全关机：由控制台后端经 SSH 执行写死的 `shutdown /s /t 0`，浏览器不能直连主机，也不能传入 SSH 命令
+- 可配置主机局域网 IP 和自定义 SSH 用户名；已配置公钥时可免填密码，并提供 SSH 连通性测试
 - 重启 HA-WBC-2 开机卡
 - 设置来电自启与童锁
 - 扫描附近 WiFi、显示信号强度并修改配网
@@ -41,7 +43,9 @@
 
 ## 工作方式
 
-浏览器只与控制面板通信，不直接接触开机卡密码或设备令牌。后端根据已保存的 WiFi 密码登录设备并取得 `tK`，随后使用 `Authorization: Bearer <tK>` 调用设备 API。令牌失效时，后端会重新登录并重试一次。
+浏览器只与控制面板通信，不直接接触开机卡密码、设备令牌或主机 SSH。后端根据已保存的 WiFi 密码登录设备并取得 `tK`，随后使用 `Authorization: Bearer <tK>` 调用设备 API。令牌失效时，后端会重新登录并重试一次。
+
+若为设备配置了 Windows 主机地址和 SSH 用户名，关机改由运行控制台的本机（通常是局域网路由器）向该主机发起 SSH，并且只执行程序内写死的命令。已配置公钥登录时，控制台会使用本机默认 SSH 私钥，不必再填写 Windows 密码。浏览器只调用控制台接口，不能提交 SSH 命令，也不能直接向主机发起 SSH 请求。
 
 ```text
 浏览器
@@ -61,29 +65,29 @@ Go HTTP Server
 
 ### 使用预编译程序
 
-从项目 Release 或本地 `dist/` 目录下载对应平台的 `1.3.9` 二进制：
+从项目 Release 或本地 `dist/` 目录下载对应平台的 `1.4.0` 二进制：
 
 | 平台 | 文件名 |
 | --- | --- |
-| Linux x86-64 | `ha-wbc-console_1.3.9_linux_amd64` |
-| Linux ARM64 | `ha-wbc-console_1.3.9_linux_arm64` |
-| macOS Intel | `ha-wbc-console_1.3.9_darwin_amd64` |
-| macOS Apple Silicon | `ha-wbc-console_1.3.9_darwin_arm64` |
-| Windows x86-64 | `ha-wbc-console_1.3.9_windows_amd64.exe` |
-| Windows ARM64 | `ha-wbc-console_1.3.9_windows_arm64.exe` |
-| Windows 32 位 | `ha-wbc-console_1.3.9_windows_386.exe` |
+| Linux x86-64 | `ha-wbc-console_1.4.0_linux_amd64` |
+| Linux ARM64 | `ha-wbc-console_1.4.0_linux_arm64` |
+| macOS Intel | `ha-wbc-console_1.4.0_darwin_amd64` |
+| macOS Apple Silicon | `ha-wbc-console_1.4.0_darwin_arm64` |
+| Windows x86-64 | `ha-wbc-console_1.4.0_windows_amd64.exe` |
+| Windows ARM64 | `ha-wbc-console_1.4.0_windows_arm64.exe` |
+| Windows 32 位 | `ha-wbc-console_1.4.0_windows_386.exe` |
 
 Linux/macOS：
 
 ```bash
-chmod +x ha-wbc-console_1.3.9_linux_amd64
-./ha-wbc-console_1.3.9_linux_amd64
+chmod +x ha-wbc-console_1.4.0_linux_amd64
+./ha-wbc-console_1.4.0_linux_amd64
 ```
 
 Windows：
 
 ```powershell
-.\ha-wbc-console_1.3.9_windows_amd64.exe
+.\ha-wbc-console_1.4.0_windows_amd64.exe
 ```
 
 打开 `http://127.0.0.1:8088`。首次运行时设置管理员密码，然后添加开机卡的名称、局域网地址和设备所连 WiFi 的密码。
@@ -200,7 +204,7 @@ go build -o ha-wbc-console .
 构建全部支持平台：
 
 ```bash
-VERSION=1.3.9 ./build.sh
+VERSION=1.4.0 ./build.sh
 ```
 
 输出位于 `dist/`，目标平台包括 Linux、macOS 和 Windows 的 amd64/arm64，以及 Windows 386。
@@ -218,6 +222,7 @@ VERSION=1.3.9 ./build.sh
 │   ├── store/                      # JSON 持久化、密码哈希及 HomeKit 协议键值存储
 │   ├── homekit/                    # HAP 桥生命周期、组件映射、mDNS 与状态同步
 │   ├── wbc/                        # HA-WBC-2 HTTP API 客户端
+│   ├── sshwin/                     # 路由器后端发起的 Windows SSH 固定命令
 │   ├── webauthn/                   # WebAuthn 注册和登录验证
 │   └── mockdev/                    # 模拟设备服务
 └── web/
@@ -234,7 +239,8 @@ VERSION=1.3.9 ./build.sh
 - WebAuthn 支持 ES256/RS256，挑战为一次性且有过期时间。
 - 数据以 JSON 原子写入，文件权限为 `0600`。
 - HomeKit 桥身份密钥、配对 PIN 和 Apple 控制器公钥保存在同一数据文件中，HomeKit 会话通信由 HAP 加密。
-- 数据文件包含设备 WiFi 密码、缓存的设备 token 和 HomeKit 配对数据，请妥善限制文件访问权限，且不要提交到 Git。
+- 数据文件包含设备 WiFi 密码、缓存的设备 token、主机 SSH 密码和 HomeKit 配对数据，请妥善限制文件访问权限，且不要提交到 Git。
+- Windows 安全关机只允许后端执行写死命令；接口拒绝任何命令、脚本或额外 SSH 参数。主机地址必须是局域网 IP。
 - HA-WBC-2 设备自身仅提供 HTTP API，因此设备通信应限制在可信局域网中。
 - 对外开放控制面板时应使用 HTTPS、强管理员密码和网络访问控制。
 
@@ -243,6 +249,8 @@ VERSION=1.3.9 ./build.sh
 ## 当前限制
 
 - 设备地址必须能由运行控制面板的主机直接访问。
+- Windows 安全关机要求主机已启用 OpenSSH Server，且关机时主机处于开机或已唤醒状态；睡眠中的主机需要先用开机卡唤醒。
+- 若控制台所在机器已配置到 Windows 的 SSH 公钥登录，编辑设备时只需填写主机地址和用户名，不必再填 Windows 密码。
 - 设备通信没有 TLS，这是设备固件 API 的限制。
 - 会话仅保存在内存中，控制面板重启后需要重新登录。
 - Passkey 与注册时使用的域名绑定；更换访问域名后需重新注册。

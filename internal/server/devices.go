@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"regexp"
@@ -11,17 +12,21 @@ import (
 	"sync"
 	"time"
 
+	"ha-wbc-console/internal/sshwin"
 	"ha-wbc-console/internal/store"
 	"ha-wbc-console/internal/wbc"
 )
 
-// publicDevice 返回给前端的设备信息(不含密码与设备令牌)。
+// publicDevice 返回给前端的设备信息(不含密码、设备令牌与 SSH 凭据)。
 type publicDevice struct {
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
 	Addr      string    `json:"addr"`
 	AutoStart *bool     `json:"autoStart"`
 	ChildLock *bool     `json:"childLock"`
+	HostAddr  string    `json:"hostAddr,omitempty"`
+	SSHUser   string    `json:"sshUser,omitempty"`
+	SSHReady  bool      `json:"sshReady"`
 	CreatedAt time.Time `json:"createdAt"`
 }
 
@@ -32,8 +37,78 @@ func toPublic(d store.Device) publicDevice {
 		Addr:      d.Addr,
 		AutoStart: d.AutoStart,
 		ChildLock: d.ChildLock,
+		HostAddr:  d.HostAddr,
+		SSHUser:   d.SSHUser,
+		SSHReady:  sshwin.Configured(d.HostAddr, d.SSHUser, d.SSHPassword, d.SSHPrivateKey),
 		CreatedAt: d.CreatedAt,
 	}
+}
+
+type deviceInput struct {
+	Name        string `json:"name"`
+	Addr        string `json:"addr"`
+	Password    string `json:"password"`
+	HostAddr    string `json:"hostAddr"`
+	SSHUser     string `json:"sshUser"`
+	SSHPassword string `json:"sshPassword"`
+}
+
+func validateSSHInput(host, user, password string, requireSecret bool) error {
+	host = strings.TrimSpace(host)
+	user = strings.TrimSpace(user)
+	if host == "" && user == "" && password == "" {
+		return nil
+	}
+	if host == "" || user == "" {
+		return errors.New("启用安全关机时需要同时填写主机地址和 SSH 用户名")
+	}
+	if err := sshwin.ValidateHost(host); err != nil {
+		return err
+	}
+	if err := sshwin.ValidateUser(user); err != nil {
+		return err
+	}
+	if requireSecret && password == "" && !sshwin.HasAuth("", "") {
+		return errors.New("未找到本机 SSH 私钥,请先配置公钥登录或填写密码")
+	}
+	return nil
+}
+
+func sshConfigFromDevice(d store.Device) sshwin.Config {
+	return sshwin.Config{
+		Host:       d.HostAddr,
+		User:       d.SSHUser,
+		Password:   d.SSHPassword,
+		PrivateKey: d.SSHPrivateKey,
+		HostKey:    d.SSHHostKey,
+	}
+}
+
+func (s *Server) runDeviceSSH(dev store.Device, action sshwin.Action) error {
+	if !sshwin.Configured(dev.HostAddr, dev.SSHUser, dev.SSHPassword, dev.SSHPrivateKey) {
+		return errors.New("尚未配置主机 SSH,请先在编辑设备中填写主机地址和用户名")
+	}
+	res, err := sshwin.Run(sshConfigFromDevice(dev), action)
+	if res.HostKey != "" && res.HostKey != dev.SSHHostKey {
+		s.store.SetDeviceSSHHostKey(dev.ID, res.HostKey)
+	}
+	return err
+}
+
+// rejectSSHCommandPayload 拒绝浏览器或其他客户端传入任何 SSH 命令或连接参数。
+func rejectSSHCommandPayload(r *http.Request) error {
+	if r.Body == nil || r.ContentLength == 0 {
+		return nil
+	}
+	defer r.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		return errors.New("请求体格式错误")
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	return errors.New("SSH 操作不接受请求参数,命令由控制台后端写死执行")
 }
 
 var addrPattern = regexp.MustCompile(`^[0-9a-zA-Z.\-]+(:\d{1,5})?$`)
@@ -60,17 +135,18 @@ func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAddDevice(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Name     string `json:"name"`
-		Addr     string `json:"addr"`
-		Password string `json:"password"`
-	}
+	var body deviceInput
 	if err := readBody(r, &body); err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	body.Addr = strings.TrimSpace(body.Addr)
 	if err := validateDeviceInput(body.Name, body.Addr); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	requireSecret := strings.TrimSpace(body.HostAddr) != "" || strings.TrimSpace(body.SSHUser) != ""
+	if err := validateSSHInput(body.HostAddr, body.SSHUser, body.SSHPassword, requireSecret); err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -79,22 +155,39 @@ func (s *Server) handleAddDevice(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, err.Error())
 		return
 	}
+	if strings.TrimSpace(body.HostAddr) != "" || strings.TrimSpace(body.SSHUser) != "" {
+		dev, err = s.store.UpdateDeviceSSH(dev.ID, store.DeviceSSH{
+			HostAddr: body.HostAddr,
+			User:     body.SSHUser,
+			Password: body.SSHPassword,
+		})
+		if err != nil {
+			fail(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
 	s.syncHomeKit()
 	ok(w, toPublic(dev))
 }
 
 func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Name     string `json:"name"`
-		Addr     string `json:"addr"`
-		Password string `json:"password"` // 为空表示不修改
-	}
+	var body deviceInput
 	if err := readBody(r, &body); err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	body.Addr = strings.TrimSpace(body.Addr)
 	if err := validateDeviceInput(body.Name, body.Addr); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	existing, found := s.store.Device(r.PathValue("id"))
+	if !found {
+		fail(w, http.StatusNotFound, "设备不存在")
+		return
+	}
+	requireSecret := strings.TrimSpace(body.HostAddr) != "" && existing.SSHPassword == "" && existing.SSHPrivateKey == ""
+	if err := validateSSHInput(body.HostAddr, body.SSHUser, body.SSHPassword, requireSecret); err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -105,6 +198,15 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		fail(w, http.StatusConflict, err.Error())
+		return
+	}
+	dev, err = s.store.UpdateDeviceSSH(dev.ID, store.DeviceSSH{
+		HostAddr: body.HostAddr,
+		User:     body.SSHUser,
+		Password: body.SSHPassword,
+	})
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.syncHomeKit()
@@ -252,6 +354,14 @@ func (s *Server) opPower(w http.ResponseWriter, r *http.Request, dev store.Devic
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if !state && sshwin.Configured(dev.HostAddr, dev.SSHUser, dev.SSHPassword, dev.SSHPrivateKey) {
+		if err := s.runDeviceSSH(dev, sshwin.ActionShutdown); err != nil {
+			fail(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		ok(w, map[string]any{"message": "已通过路由器向主机发送正常关机指令"})
+		return
+	}
 	if _, err := s.deviceCall(dev, func(t string) (map[string]any, error) {
 		return s.wbc.SetPowerState(dev.Addr, t, state)
 	}); err != nil {
@@ -263,6 +373,40 @@ func (s *Server) opPower(w http.ResponseWriter, r *http.Request, dev store.Devic
 		action = "关机"
 	}
 	ok(w, map[string]any{"message": fmt.Sprintf("已发送%s指令", action)})
+}
+
+func (s *Server) opSleep(w http.ResponseWriter, r *http.Request, dev store.Device) {
+	if _, err := s.deviceCall(dev, func(t string) (map[string]any, error) {
+		return s.wbc.SetPowerState(dev.Addr, t, false)
+	}); err != nil {
+		proxyErr(w, err)
+		return
+	}
+	ok(w, map[string]any{"message": "已发送睡眠指令(短按电源键)"})
+}
+
+func (s *Server) opSafeShutdown(w http.ResponseWriter, r *http.Request, dev store.Device) {
+	if err := rejectSSHCommandPayload(r); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.runDeviceSSH(dev, sshwin.ActionShutdown); err != nil {
+		fail(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	ok(w, map[string]any{"message": "已通过路由器向主机发送正常关机指令"})
+}
+
+func (s *Server) opSSHTest(w http.ResponseWriter, r *http.Request, dev store.Device) {
+	if err := rejectSSHCommandPayload(r); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.runDeviceSSH(dev, sshwin.ActionTest); err != nil {
+		fail(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	ok(w, map[string]any{"message": "SSH 连接正常,测试命令已由路由器执行"})
 }
 
 func (s *Server) opRestart(w http.ResponseWriter, r *http.Request, dev store.Device) {

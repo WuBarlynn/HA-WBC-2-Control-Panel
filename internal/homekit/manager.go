@@ -23,6 +23,7 @@ import (
 	haplog "github.com/brutella/hap/log"
 	"github.com/brutella/hap/service"
 
+	"ha-wbc-console/internal/sshwin"
 	"ha-wbc-console/internal/store"
 	"ha-wbc-console/internal/wbc"
 )
@@ -689,6 +690,25 @@ func (m *Manager) getState(id string) (deviceState, error) {
 }
 
 func (m *Manager) setPower(id string, on bool) error {
+	if !on {
+		dev, ok := m.store.Device(id)
+		if !ok {
+			return store.ErrNotFound
+		}
+		if sshwin.Configured(dev.HostAddr, dev.SSHUser, dev.SSHPassword, dev.SSHPrivateKey) {
+			res, err := sshwin.Run(sshwin.Config{
+				Host:       dev.HostAddr,
+				User:       dev.SSHUser,
+				Password:   dev.SSHPassword,
+				PrivateKey: dev.SSHPrivateKey,
+				HostKey:    dev.SSHHostKey,
+			}, sshwin.ActionShutdown)
+			if res.HostKey != "" && res.HostKey != dev.SSHHostKey {
+				m.store.SetDeviceSSHHostKey(id, res.HostKey)
+			}
+			return err
+		}
+	}
 	_, err := m.deviceCall(id, func(dev store.Device, token string) (map[string]any, error) {
 		return m.wbc.SetPowerState(dev.Addr, token, on)
 	})

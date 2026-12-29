@@ -20,7 +20,9 @@
 | Scope | 可调用 |
 |-------|--------|
 | `read` | `GET /api/devices`、`/api/overview`、设备 status/info/device-state/wifi-list/check-update/update-progress |
-| `power` | `POST .../power`、`restart`、`autostart`、`childlock`、`force-shutdown` |
+| `power` | `POST .../power`、`restart`、`autostart`、`childlock`、`force-shutdown`、`sleep`、`safe-shutdown` |
+
+`POST .../ssh-test` 仅人类会话可用。安全关机与 SSH 测试都不接受命令参数，由控制台后端执行写死指令。
 
 人类会话：上述全部 + 设备 CRUD、配网、固件、出厂、改密、Passkey、HomeKit、Token 管理。
 
@@ -41,7 +43,7 @@ curl -sS 'https://wbc.wubarlynn.top/api/overview' \
   -H 'Authorization: Bearer wbc_REPLACE_WITH_API_TOKEN'
 ```
 
-开机（`DEVICE_ID` 来自 devices/overview；`state: true` 开 / `false` 关）：
+开机（`DEVICE_ID` 来自 devices/overview；`state: true` 开 / `false` 关。若已配置主机 SSH，`state: false` 由控制台后端执行 Windows 正常关机）：
 
 ```bash
 curl -sS -X POST 'https://wbc.wubarlynn.top/api/devices/DEVICE_ID/power' \
