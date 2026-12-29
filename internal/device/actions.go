@@ -47,6 +47,9 @@ func (s *Service) PowerOn(ctx context.Context, id string) error {
 		_, err := s.callWrite(ctx, id, "power-on", func(dev store.Device, token string) (map[string]any, error) {
 			return s.wbc.SetPowerState(ctx, dev.Addr, token, true)
 		})
+		if err == nil {
+			s.InvalidateReads(id)
+		}
 		return err
 	})
 }
@@ -131,6 +134,7 @@ func (s *Service) SetChildLock(ctx context.Context, id string, on bool) error {
 		if err != nil {
 			return err
 		}
+		s.InvalidateReads(id)
 		if saveErr := s.store.SetDeviceFlag(id, "childLock", on); saveErr != nil {
 			return saveErr
 		}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"sync"
+	"time"
 
 	"ha-wbc-console/internal/sshwin"
 	"ha-wbc-console/internal/store"
@@ -91,6 +92,16 @@ type Service struct {
 	logins   map[string]*loginCall
 	locks    map[string]*sync.Mutex
 	lockRefs map[string]int
+
+	now          func() time.Time
+	limit        chan struct{}
+	cache        map[string]cacheEntry
+	inflight     map[string]*inflightRead
+	unprobed     map[string]bool
+	inFlightN    int
+	peakInFlight int
+	overviewWait time.Duration
+	readGen      map[string]uint64
 }
 
 type loginCall struct {
@@ -108,33 +119,50 @@ func New(st Store, client Client, ssh SSHRunner) *Service {
 		ssh = defaultSSH{}
 	}
 	return &Service{
-		store:    st,
-		wbc:      client,
-		ssh:      ssh,
-		versions: make(map[string]uint64),
-		logins:   make(map[string]*loginCall),
-		locks:    make(map[string]*sync.Mutex),
-		lockRefs: make(map[string]int),
+		store:        st,
+		wbc:          client,
+		ssh:          ssh,
+		versions:     make(map[string]uint64),
+		logins:       make(map[string]*loginCall),
+		locks:        make(map[string]*sync.Mutex),
+		lockRefs:     make(map[string]int),
+		now:          time.Now,
+		limit:        make(chan struct{}, defaultConcurrency),
+		cache:        make(map[string]cacheEntry),
+		inflight:     make(map[string]*inflightRead),
+		unprobed:     make(map[string]bool),
+		overviewWait: overviewBudget,
+		readGen:      make(map[string]uint64),
 	}
+}
+
+// SetClock 仅供测试注入时钟。
+func (s *Service) SetClock(now func() time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.now = now
 }
 
 // Invalidate 在改地址、改认证或删除设备后使旧结果失效。
 func (s *Service) Invalidate(id string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.versions[id]++
 	delete(s.logins, loginKey(id, s.versions[id]-1))
+	s.mu.Unlock()
+	s.dropCache(id)
 }
 
 // Forget 删除设备后回收版本、登录合并和空闲锁。
 func (s *Service) Forget(id string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.versions[id]++
 	if s.lockRefs[id] == 0 {
 		delete(s.locks, id)
 		delete(s.lockRefs, id)
 	}
+	delete(s.unprobed, id)
+	s.mu.Unlock()
+	s.dropCache(id)
 }
 
 func (s *Service) versionOf(id string) uint64 {

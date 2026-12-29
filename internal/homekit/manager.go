@@ -652,7 +652,11 @@ func (m *Manager) lockForDevice(id string) *sync.Mutex {
 }
 
 func (m *Manager) getState(id string) (deviceState, error) {
-	parsed, err := m.devices.ParsedDeviceState(context.Background(), id)
+	raw, err := m.devices.CachedState(context.Background(), id)
+	if err != nil {
+		return deviceState{}, err
+	}
+	parsed := device.ParseState(raw)
 	if err != nil {
 		return deviceState{}, err
 	}
