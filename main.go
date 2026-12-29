@@ -18,12 +18,10 @@ import (
 	"syscall"
 	"time"
 
-	"ha-wbc-console/internal/device"
 	"ha-wbc-console/internal/homekit"
 	"ha-wbc-console/internal/mockdev"
 	"ha-wbc-console/internal/server"
 	"ha-wbc-console/internal/store"
-	"ha-wbc-console/internal/wbc"
 )
 
 //go:embed all:web
@@ -79,20 +77,29 @@ func main() {
 		log.Fatalf("加载内嵌前端资源失败: %v", err)
 	}
 
-	deviceSvc := device.New(st, wbc.New(), nil)
-	homeKitManager, err := homekit.NewWithDevices(st, version, deviceSvc)
+	homeKitManager, err := homekit.New(st, version)
 	if err != nil {
 		log.Fatalf("初始化 HomeKit 失败: %v", err)
 	}
 	if err := homeKitManager.Start(); err != nil {
 		// 控制台仍可启动，管理员可在系统设置中修正端口或重新启用。
 		log.Printf("[homekit] 自动启动失败: %v", err)
+		// 开机早期局域网接口可能尚未就绪，稍后自动重试，避免 HomeKit 一直未启动。
+		go func() {
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+			for range ticker.C {
+				if err := homeKitManager.Start(); err == nil {
+					log.Printf("[homekit] 自动重试启动成功")
+					return
+				}
+			}
+		}()
 	}
-	homeKitManager.StartSupervisor()
 
 	httpServer := &http.Server{
 		Addr:              *addr,
-		Handler:           server.NewWithDevices(st, webFS, homeKitManager, deviceSvc),
+		Handler:           server.New(st, webFS, homeKitManager),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -127,9 +134,6 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(ctx)
-	if err := st.Close(); err != nil {
-		log.Printf("刷新统计数据失败: %v", err)
-	}
 }
 
 // displayAddr 将 ":8088" 之类的监听地址转成可点击的 URL 主机部分。

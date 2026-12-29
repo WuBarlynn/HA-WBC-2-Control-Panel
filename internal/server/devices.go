@@ -1,16 +1,17 @@
 package server
 
 import (
-	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
-	"ha-wbc-console/internal/device"
 	"ha-wbc-console/internal/sshwin"
 	"ha-wbc-console/internal/store"
 	"ha-wbc-console/internal/wbc"
@@ -73,11 +74,25 @@ func validateSSHInput(host, user, password string, requireSecret bool) error {
 	return nil
 }
 
-func (s *Server) runDeviceSSH(ctx context.Context, dev store.Device, action sshwin.Action) error {
-	if action == sshwin.ActionTest {
-		return s.devices.SSHTest(ctx, dev.ID)
+func sshConfigFromDevice(d store.Device) sshwin.Config {
+	return sshwin.Config{
+		Host:       d.HostAddr,
+		User:       d.SSHUser,
+		Password:   d.SSHPassword,
+		PrivateKey: d.SSHPrivateKey,
+		HostKey:    d.SSHHostKey,
 	}
-	return s.devices.SafeShutdown(ctx, dev.ID)
+}
+
+func (s *Server) runDeviceSSH(dev store.Device, action sshwin.Action) error {
+	if !sshwin.Configured(dev.HostAddr, dev.SSHUser, dev.SSHPassword, dev.SSHPrivateKey) {
+		return errors.New("尚未配置主机 SSH,请先在编辑设备中填写主机地址和用户名")
+	}
+	res, err := sshwin.Run(sshConfigFromDevice(dev), action)
+	if res.HostKey != "" && res.HostKey != dev.SSHHostKey {
+		s.store.SetDeviceSSHHostKey(dev.ID, res.HostKey)
+	}
+	return err
 }
 
 // rejectSSHCommandPayload 拒绝浏览器或其他客户端传入任何 SSH 命令或连接参数。
@@ -135,20 +150,22 @@ func (s *Server) handleAddDevice(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	var ssh *store.DeviceSSH
-	if strings.TrimSpace(body.HostAddr) != "" || strings.TrimSpace(body.SSHUser) != "" || strings.TrimSpace(body.SSHPassword) != "" {
-		ssh = &store.DeviceSSH{
+	dev, err := s.store.AddDevice(strings.TrimSpace(body.Name), body.Addr, body.Password)
+	if err != nil {
+		fail(w, http.StatusConflict, err.Error())
+		return
+	}
+	if strings.TrimSpace(body.HostAddr) != "" || strings.TrimSpace(body.SSHUser) != "" {
+		dev, err = s.store.UpdateDeviceSSH(dev.ID, store.DeviceSSH{
 			HostAddr: body.HostAddr,
 			User:     body.SSHUser,
 			Password: body.SSHPassword,
+		})
+		if err != nil {
+			fail(w, http.StatusInternalServerError, err.Error())
+			return
 		}
 	}
-	dev, err := s.store.AddDeviceWithSSH(strings.TrimSpace(body.Name), body.Addr, body.Password, ssh)
-	if err != nil {
-		writeStoreError(w, err)
-		return
-	}
-	s.devices.Invalidate(dev.ID)
 	s.syncHomeKit()
 	ok(w, toPublic(dev))
 }
@@ -174,28 +191,33 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	ssh := store.DeviceSSH{
+	dev, err := s.store.UpdateDevice(r.PathValue("id"), strings.TrimSpace(body.Name), body.Addr, body.Password)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			fail(w, http.StatusNotFound, err.Error())
+			return
+		}
+		fail(w, http.StatusConflict, err.Error())
+		return
+	}
+	dev, err = s.store.UpdateDeviceSSH(dev.ID, store.DeviceSSH{
 		HostAddr: body.HostAddr,
 		User:     body.SSHUser,
 		Password: body.SSHPassword,
-	}
-	dev, err := s.store.UpdateDeviceWithSSH(r.PathValue("id"), strings.TrimSpace(body.Name), body.Addr, body.Password, &ssh)
+	})
 	if err != nil {
-		writeStoreError(w, err)
+		fail(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.devices.Invalidate(dev.ID)
 	s.syncHomeKit()
 	ok(w, toPublic(dev))
 }
 
 func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if err := s.store.DeleteDevice(id); err != nil {
-		writeStoreError(w, err)
+	if err := s.store.DeleteDevice(r.PathValue("id")); err != nil {
+		fail(w, http.StatusNotFound, err.Error())
 		return
 	}
-	s.devices.Forget(id)
 	s.syncHomeKit()
 	ok(w, nil)
 }
@@ -218,11 +240,17 @@ func (s *Server) handleTestDevice(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "设备不存在")
 		return
 	}
-	status, err := s.devices.TestLogin(r.Context(), dev.ID)
+	status, err := s.wbc.GetConnectStatus(dev.Addr)
 	if err != nil {
 		fail(w, http.StatusBadGateway, "设备无法连接: "+err.Error())
 		return
 	}
+	token, err := s.wbc.Login(dev.Addr, dev.Password)
+	if err != nil {
+		fail(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.store.SetDeviceToken(dev.ID, token)
 	ok(w, map[string]any{"status": status, "loginOk": true})
 }
 
@@ -240,13 +268,33 @@ func (s *Server) deviceHandler(op func(w http.ResponseWriter, r *http.Request, d
 	}
 }
 
+// deviceCall 确保持有有效设备令牌后调用 fn;令牌失效时自动重新登录并重试一次。
+func (s *Server) deviceCall(dev store.Device, fn func(token string) (map[string]any, error)) (map[string]any, error) {
+	token := dev.Token
+	if token == "" {
+		t, err := s.wbc.Login(dev.Addr, dev.Password)
+		if err != nil {
+			return nil, err
+		}
+		s.store.SetDeviceToken(dev.ID, t)
+		token = t
+	}
+	res, err := fn(token)
+	var de *wbc.DeviceError
+	if err != nil && errors.As(err, &de) {
+		// 设备有应答但拒绝,多半是令牌过期:重新登录再试一次
+		t, loginErr := s.wbc.Login(dev.Addr, dev.Password)
+		if loginErr != nil {
+			return nil, loginErr
+		}
+		s.store.SetDeviceToken(dev.ID, t)
+		return fn(t)
+	}
+	return res, err
+}
+
 // proxyErr 将设备调用错误翻译为 HTTP 响应。
 func proxyErr(w http.ResponseWriter, err error) {
-	var unknown *device.UnknownResultError
-	if errors.As(err, &unknown) {
-		fail(w, http.StatusGatewayTimeout, err.Error())
-		return
-	}
 	var de *wbc.DeviceError
 	if errors.As(err, &de) {
 		fail(w, http.StatusBadGateway, err.Error())
@@ -256,7 +304,7 @@ func proxyErr(w http.ResponseWriter, err error) {
 }
 
 func (s *Server) opStatus(w http.ResponseWriter, r *http.Request, dev store.Device) {
-	res, err := s.devices.ConnectStatus(r.Context(), dev.ID)
+	res, err := s.wbc.GetConnectStatus(dev.Addr)
 	if err != nil {
 		proxyErr(w, err)
 		return
@@ -265,7 +313,9 @@ func (s *Server) opStatus(w http.ResponseWriter, r *http.Request, dev store.Devi
 }
 
 func (s *Server) opInfo(w http.ResponseWriter, r *http.Request, dev store.Device) {
-	res, err := s.devices.Info(r.Context(), dev.ID)
+	res, err := s.deviceCall(dev, func(t string) (map[string]any, error) {
+		return s.wbc.GetDeviceInfo(dev.Addr, t)
+	})
 	if err != nil {
 		proxyErr(w, err)
 		return
@@ -274,7 +324,9 @@ func (s *Server) opInfo(w http.ResponseWriter, r *http.Request, dev store.Device
 }
 
 func (s *Server) opDeviceState(w http.ResponseWriter, r *http.Request, dev store.Device) {
-	res, err := s.devices.DeviceState(r.Context(), dev.ID)
+	res, err := s.deviceCall(dev, func(t string) (map[string]any, error) {
+		return s.wbc.GetDeviceState(dev.Addr, t)
+	})
 	if err != nil {
 		proxyErr(w, err)
 		return
@@ -302,24 +354,31 @@ func (s *Server) opPower(w http.ResponseWriter, r *http.Request, dev store.Devic
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if state {
-		if err := s.devices.PowerOn(r.Context(), dev.ID); err != nil {
-			proxyErr(w, err)
+	if !state && sshwin.Configured(dev.HostAddr, dev.SSHUser, dev.SSHPassword, dev.SSHPrivateKey) {
+		if err := s.runDeviceSSH(dev, sshwin.ActionShutdown); err != nil {
+			fail(w, http.StatusBadGateway, err.Error())
 			return
 		}
-		ok(w, map[string]any{"message": "已发送开机指令"})
+		ok(w, map[string]any{"message": "已通过路由器向主机发送正常关机指令"})
 		return
 	}
-	msg, err := s.devices.PowerOff(r.Context(), dev.ID)
-	if err != nil {
-		fail(w, http.StatusBadGateway, err.Error())
+	if _, err := s.deviceCall(dev, func(t string) (map[string]any, error) {
+		return s.wbc.SetPowerState(dev.Addr, t, state)
+	}); err != nil {
+		proxyErr(w, err)
 		return
 	}
-	ok(w, map[string]any{"message": msg})
+	action := "开机"
+	if !state {
+		action = "关机"
+	}
+	ok(w, map[string]any{"message": fmt.Sprintf("已发送%s指令", action)})
 }
 
 func (s *Server) opSleep(w http.ResponseWriter, r *http.Request, dev store.Device) {
-	if err := s.devices.Sleep(r.Context(), dev.ID); err != nil {
+	if _, err := s.deviceCall(dev, func(t string) (map[string]any, error) {
+		return s.wbc.SetPowerState(dev.Addr, t, false)
+	}); err != nil {
 		proxyErr(w, err)
 		return
 	}
@@ -331,7 +390,7 @@ func (s *Server) opSafeShutdown(w http.ResponseWriter, r *http.Request, dev stor
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.runDeviceSSH(r.Context(), dev, sshwin.ActionShutdown); err != nil {
+	if err := s.runDeviceSSH(dev, sshwin.ActionShutdown); err != nil {
 		fail(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -343,7 +402,7 @@ func (s *Server) opSSHTest(w http.ResponseWriter, r *http.Request, dev store.Dev
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.runDeviceSSH(r.Context(), dev, sshwin.ActionTest); err != nil {
+	if err := s.runDeviceSSH(dev, sshwin.ActionTest); err != nil {
 		fail(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -351,7 +410,9 @@ func (s *Server) opSSHTest(w http.ResponseWriter, r *http.Request, dev store.Dev
 }
 
 func (s *Server) opRestart(w http.ResponseWriter, r *http.Request, dev store.Device) {
-	if err := s.devices.Restart(r.Context(), dev.ID); err != nil {
+	if _, err := s.deviceCall(dev, func(t string) (map[string]any, error) {
+		return s.wbc.Restart(dev.Addr, t)
+	}); err != nil {
 		proxyErr(w, err)
 		return
 	}
@@ -364,15 +425,13 @@ func (s *Server) opAutoStart(w http.ResponseWriter, r *http.Request, dev store.D
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.devices.SetAutoStart(r.Context(), dev.ID, state); err != nil {
-		if errors.Is(err, store.ErrPersist) {
-			log.Printf("[device] 命令已执行但本地缓存未保存 device=%s flag=autoStart", dev.ID)
-			ok(w, nil)
-			return
-		}
+	if _, err := s.deviceCall(dev, func(t string) (map[string]any, error) {
+		return s.wbc.SetAutoStartState(dev.Addr, t, state)
+	}); err != nil {
 		proxyErr(w, err)
 		return
 	}
+	s.store.SetDeviceFlag(dev.ID, "autoStart", state)
 	ok(w, nil)
 }
 
@@ -382,20 +441,20 @@ func (s *Server) opChildLock(w http.ResponseWriter, r *http.Request, dev store.D
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.devices.SetChildLock(r.Context(), dev.ID, state); err != nil {
-		if errors.Is(err, store.ErrPersist) {
-			log.Printf("[device] 命令已执行但本地缓存未保存 device=%s flag=childLock", dev.ID)
-			ok(w, nil)
-			return
-		}
+	if _, err := s.deviceCall(dev, func(t string) (map[string]any, error) {
+		return s.wbc.SetChildLockState(dev.Addr, t, state)
+	}); err != nil {
 		proxyErr(w, err)
 		return
 	}
+	s.store.SetDeviceFlag(dev.ID, "childLock", state)
 	ok(w, nil)
 }
 
 func (s *Server) opForceShutdown(w http.ResponseWriter, r *http.Request, dev store.Device) {
-	if err := s.devices.ForceShutdown(r.Context(), dev.ID); err != nil {
+	if _, err := s.deviceCall(dev, func(t string) (map[string]any, error) {
+		return s.wbc.SetForceShutdown(dev.Addr, t)
+	}); err != nil {
 		proxyErr(w, err)
 		return
 	}
@@ -415,7 +474,9 @@ func (s *Server) opSetWiFi(w http.ResponseWriter, r *http.Request, dev store.Dev
 		fail(w, http.StatusBadRequest, "WiFi 名称不能为空")
 		return
 	}
-	if err := s.devices.SetWiFi(r.Context(), dev.ID, body.SSID, body.Password); err != nil {
+	if _, err := s.deviceCall(dev, func(t string) (map[string]any, error) {
+		return s.wbc.SetWiFi(dev.Addr, t, body.SSID, body.Password)
+	}); err != nil {
 		proxyErr(w, err)
 		return
 	}
@@ -423,7 +484,9 @@ func (s *Server) opSetWiFi(w http.ResponseWriter, r *http.Request, dev store.Dev
 }
 
 func (s *Server) opWifiList(w http.ResponseWriter, r *http.Request, dev store.Device) {
-	res, err := s.devices.WifiList(r.Context(), dev.ID)
+	res, err := s.deviceCall(dev, func(t string) (map[string]any, error) {
+		return s.wbc.GetWifiList(dev.Addr, t)
+	})
 	if err != nil {
 		proxyErr(w, err)
 		return
@@ -432,7 +495,13 @@ func (s *Server) opWifiList(w http.ResponseWriter, r *http.Request, dev store.De
 }
 
 func (s *Server) opCheckUpdate(w http.ResponseWriter, r *http.Request, dev store.Device) {
-	res, err := s.devices.CheckUpdate(r.Context(), dev.ID, r.URL.Query().Get("fs_version"))
+	fsVersion := r.URL.Query().Get("fs_version")
+	if fsVersion == "" {
+		fsVersion = "1.0.3"
+	}
+	res, err := s.deviceCall(dev, func(t string) (map[string]any, error) {
+		return s.wbc.CheckUpdate(dev.Addr, t, fsVersion)
+	})
 	if err != nil {
 		proxyErr(w, err)
 		return
@@ -441,7 +510,7 @@ func (s *Server) opCheckUpdate(w http.ResponseWriter, r *http.Request, dev store
 }
 
 func (s *Server) opUpdateProgress(w http.ResponseWriter, r *http.Request, dev store.Device) {
-	res, err := s.devices.UpdateProgress(r.Context(), dev.ID)
+	res, err := s.wbc.GetUpdateProgress(dev.Addr)
 	if err != nil {
 		proxyErr(w, err)
 		return
@@ -450,7 +519,9 @@ func (s *Server) opUpdateProgress(w http.ResponseWriter, r *http.Request, dev st
 }
 
 func (s *Server) opFirmwareUpdate(w http.ResponseWriter, r *http.Request, dev store.Device) {
-	if err := s.devices.FirmwareUpdate(r.Context(), dev.ID); err != nil {
+	if _, err := s.deviceCall(dev, func(t string) (map[string]any, error) {
+		return s.wbc.FirmwareUpdate(dev.Addr, t)
+	}); err != nil {
 		proxyErr(w, err)
 		return
 	}
@@ -458,44 +529,69 @@ func (s *Server) opFirmwareUpdate(w http.ResponseWriter, r *http.Request, dev st
 }
 
 func (s *Server) opFactoryReset(w http.ResponseWriter, r *http.Request, dev store.Device) {
-	if err := s.devices.FactoryReset(r.Context(), dev.ID); err != nil {
+	if _, err := s.deviceCall(dev, func(t string) (map[string]any, error) {
+		return s.wbc.FactoryReset(dev.Addr, t)
+	}); err != nil {
 		proxyErr(w, err)
 		return
 	}
+	s.store.SetDeviceToken(dev.ID, "")
 	ok(w, map[string]any{"message": "设备已恢复出厂设置"})
 }
 
 // ---- 仪表盘聚合 ----
 
 type overviewItem struct {
-	Device       publicDevice   `json:"device"`
-	Online       bool           `json:"online"`
-	Status       map[string]any `json:"status,omitempty"`
-	Info         map[string]any `json:"info,omitempty"`
-	DeviceState  map[string]any `json:"deviceState,omitempty"`
-	Error        string         `json:"error,omitempty"`
-	Stale        bool           `json:"stale,omitempty"`
-	ObservedAt   time.Time      `json:"observedAt,omitzero"`
-	Reachability string         `json:"reachability,omitempty"`
+	Device      publicDevice   `json:"device"`
+	Online      bool           `json:"online"`
+	Status      map[string]any `json:"status,omitempty"`
+	Info        map[string]any `json:"info,omitempty"`
+	DeviceState map[string]any `json:"deviceState,omitempty"`
+	Error       string         `json:"error,omitempty"`
 }
 
 // handleOverview 并发抓取全部设备的连接状态与详细信息。
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
-	force := r.URL.Query().Get("refresh") == "1"
-	raw := s.devices.OverviewForce(r.Context(), force)
-	items := make([]overviewItem, 0, len(raw))
-	for _, it := range raw {
-		items = append(items, overviewItem{
-			Device:       toPublic(it.Device),
-			Online:       it.Online,
-			Status:       it.Status,
-			Info:         it.Info,
-			DeviceState:  it.DeviceState,
-			Error:        it.Error,
-			Stale:        it.Stale,
-			ObservedAt:   it.ObservedAt,
-			Reachability: it.Reachability,
-		})
+	devs := s.store.Devices()
+	items := make([]overviewItem, len(devs))
+	var wg sync.WaitGroup
+	for i, dev := range devs {
+		wg.Add(1)
+		go func(i int, dev store.Device) {
+			defer wg.Done()
+			item := overviewItem{Device: toPublic(dev)}
+			status, err := s.wbc.GetConnectStatus(dev.Addr)
+			if err != nil {
+				item.Error = "设备离线或无法连接"
+				items[i] = item
+				return
+			}
+			item.Online = true
+			item.Status = status
+			info, err := s.deviceCall(dev, func(t string) (map[string]any, error) {
+				return s.wbc.GetDeviceInfo(dev.Addr, t)
+			})
+			if err != nil {
+				item.Error = err.Error()
+			} else {
+				item.Info = info
+			}
+			deviceState, err := s.deviceCall(dev, func(t string) (map[string]any, error) {
+				return s.wbc.GetDeviceState(dev.Addr, t)
+			})
+			if err != nil {
+				if item.Error == "" {
+					item.Error = err.Error()
+				}
+			} else {
+				item.DeviceState = deviceState
+			}
+			items[i] = item
+		}(i, dev)
 	}
+	wg.Wait()
+	sort.SliceStable(items, func(a, b int) bool {
+		return items[a].Device.CreatedAt.Before(items[b].Device.CreatedAt)
+	})
 	ok(w, items)
 }

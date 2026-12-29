@@ -23,23 +23,11 @@ const pbkdf2Iterations = 120000
 
 var (
 	ErrNotFound         = errors.New("设备不存在")
-	ErrDuplicateAddr    = errors.New("设备地址已存在")
-	ErrPersist          = errors.New("保存配置失败")
 	ErrBadPassword      = errors.New("密码错误")
 	ErrAlreadySetup     = errors.New("系统已初始化")
 	ErrNotInitialized   = errors.New("系统尚未初始化")
 	ErrAPITokenNotFound = errors.New("API Token 不存在")
-	ErrPasskeyNotFound  = errors.New("通行密钥不存在")
 )
-
-type persistError struct {
-	err error
-}
-
-func (e persistError) Error() string { return ErrPersist.Error() }
-func (e persistError) Unwrap() error { return e.err }
-
-func (e persistError) Is(target error) bool { return target == ErrPersist }
 
 // Device 一张开机卡的配置与缓存状态。
 type Device struct {
@@ -113,35 +101,9 @@ type persisted struct {
 
 // Store 线程安全的 JSON 文件存储。
 type Store struct {
-	mu           sync.RWMutex
-	path         string
-	data         persisted
-	persistCount int
-	writeHook    func(path string, payload []byte) error
-	pendingUsage map[string]time.Time
-	usageEvery   time.Duration
-	stopUsage    chan struct{}
-	usageOnce    sync.Once
-}
-
-// PersistCount 返回成功提交到磁盘的次数。
-func (s *Store) PersistCount() int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.persistCount
-}
-
-// SetWriteHook 仅供测试替换原子写盘。返回 restore 以恢复默认实现。
-func (s *Store) SetWriteHook(fn func(path string, payload []byte) error) func() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	prev := s.writeHook
-	s.writeHook = fn
-	return func() {
-		s.mu.Lock()
-		s.writeHook = prev
-		s.mu.Unlock()
-	}
+	mu   sync.RWMutex
+	path string
+	data persisted
 }
 
 // Open 读取(或准备创建)指定路径的数据文件。
@@ -160,39 +122,20 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
-// save 将当前内存状态原子写入磁盘,调用方需持有写锁。
+// save 将数据原子写入磁盘,调用方需持有写锁。
 func (s *Store) save() error {
-	return s.savePersisted(s.data)
-}
-
-func (s *Store) savePersisted(data persisted) error {
-	b, err := json.MarshalIndent(&data, "", "  ")
+	b, err := json.MarshalIndent(&s.data, "", "  ")
 	if err != nil {
-		return persistError{err: err}
+		return err
 	}
-	if s.writeHook != nil {
-		if err := s.writeHook(s.path, b); err != nil {
-			return persistError{err: err}
-		}
-		s.persistCount++
-		return nil
-	}
-	if err := writeAtomic(s.path, b); err != nil {
-		return persistError{err: err}
-	}
-	s.persistCount++
-	return nil
-}
-
-func writeAtomic(path string, b []byte) error {
-	dir := filepath.Dir(path)
+	dir := filepath.Dir(s.path)
 	if dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
 	}
 
-	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	f, err := os.CreateTemp(dir, "."+filepath.Base(s.path)+".tmp-*")
 	if err != nil {
 		return err
 	}
@@ -213,122 +156,13 @@ func writeAtomic(path string, b []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := os.Rename(tmp, s.path); err != nil {
 		return err
 	}
 	// 尽力同步目录项；部分平台/文件系统不支持目录 Sync，数据文件本身已同步。
 	if d, err := os.Open(dir); err == nil {
 		_ = d.Sync()
 		_ = d.Close()
-	}
-	return nil
-}
-
-func cloneBytes(in []byte) []byte {
-	if in == nil {
-		return nil
-	}
-	return append([]byte(nil), in...)
-}
-
-func cloneBool(v *bool) *bool {
-	if v == nil {
-		return nil
-	}
-	cp := *v
-	return &cp
-}
-
-func cloneDevice(d *Device) *Device {
-	if d == nil {
-		return nil
-	}
-	cp := *d
-	cp.AutoStart = cloneBool(d.AutoStart)
-	cp.ChildLock = cloneBool(d.ChildLock)
-	return &cp
-}
-
-func clonePasskey(p *Passkey) *Passkey {
-	if p == nil {
-		return nil
-	}
-	cp := *p
-	cp.PublicKey = cloneBytes(p.PublicKey)
-	return &cp
-}
-
-func cloneAPIToken(t *APIToken) *APIToken {
-	if t == nil {
-		return nil
-	}
-	cp := *t
-	if t.Scopes != nil {
-		cp.Scopes = append([]string(nil), t.Scopes...)
-	}
-	return &cp
-}
-
-func clonePersisted(src persisted) persisted {
-	dst := persisted{
-		AdminHash: src.AdminHash,
-		HomeKit:   src.HomeKit,
-	}
-	dst.UserHandle = cloneBytes(src.UserHandle)
-	if src.Devices != nil {
-		dst.Devices = make([]*Device, len(src.Devices))
-		for i, d := range src.Devices {
-			dst.Devices[i] = cloneDevice(d)
-		}
-	}
-	if src.Passkeys != nil {
-		dst.Passkeys = make([]*Passkey, len(src.Passkeys))
-		for i, p := range src.Passkeys {
-			dst.Passkeys[i] = clonePasskey(p)
-		}
-	}
-	if src.APITokens != nil {
-		dst.APITokens = make([]*APIToken, len(src.APITokens))
-		for i, tok := range src.APITokens {
-			dst.APITokens[i] = cloneAPIToken(tok)
-		}
-	}
-	if src.HomeKitData != nil {
-		dst.HomeKitData = make(map[string][]byte, len(src.HomeKitData))
-		for k, v := range src.HomeKitData {
-			dst.HomeKitData[k] = cloneBytes(v)
-		}
-	}
-	return dst
-}
-
-// commitLocked 在候选副本上修改,写盘成功后再替换内存。调用方需持有写锁。
-func (s *Store) commitLocked(mutate func(next *persisted) error) error {
-	next := clonePersisted(s.data)
-	if err := mutate(&next); err != nil {
-		return err
-	}
-	if err := s.savePersisted(next); err != nil {
-		return err
-	}
-	s.data = next
-	return nil
-}
-
-func findDevice(data *persisted, id string) *Device {
-	for _, d := range data.Devices {
-		if d.ID == id {
-			return d
-		}
-	}
-	return nil
-}
-
-func duplicateAddr(data *persisted, addr, skipID string) *Device {
-	for _, d := range data.Devices {
-		if d.ID != skipID && d.Addr == addr {
-			return d
-		}
 	}
 	return nil
 }
@@ -349,11 +183,8 @@ func (s *Store) SetupAdmin(password string) error {
 	if s.data.AdminHash != "" {
 		return ErrAlreadySetup
 	}
-	hash := hashPassword(password)
-	return s.commitLocked(func(next *persisted) error {
-		next.AdminHash = hash
-		return nil
-	})
+	s.data.AdminHash = hashPassword(password)
+	return s.save()
 }
 
 // CheckAdmin 校验管理员密码。
@@ -376,11 +207,8 @@ func (s *Store) ChangeAdmin(oldPassword, newPassword string) error {
 	if !verifyPassword(s.data.AdminHash, oldPassword) {
 		return ErrBadPassword
 	}
-	hash := hashPassword(newPassword)
-	return s.commitLocked(func(next *persisted) error {
-		next.AdminHash = hash
-		return nil
-	})
+	s.data.AdminHash = hashPassword(newPassword)
+	return s.save()
 }
 
 // ---- 设备管理 ----
@@ -408,40 +236,14 @@ func (s *Store) Device(id string) (Device, bool) {
 	return Device{}, false
 }
 
-func applySSH(d *Device, cfg DeviceSSH) {
-	host := strings.TrimSpace(cfg.HostAddr)
-	user := strings.TrimSpace(cfg.User)
-	if d.HostAddr != host || d.SSHUser != user {
-		d.SSHHostKey = ""
-	}
-	d.HostAddr = host
-	d.SSHUser = user
-	if cfg.ClearPassword {
-		d.SSHPassword = ""
-	} else if cfg.Password != "" {
-		d.SSHPassword = cfg.Password
-	}
-	if cfg.PrivateKey != "" {
-		d.SSHPrivateKey = cfg.PrivateKey
-	}
-	if host == "" && user == "" {
-		d.SSHPassword = ""
-		d.SSHPrivateKey = ""
-		d.SSHHostKey = ""
-	}
-}
-
 // AddDevice 添加设备。
 func (s *Store) AddDevice(name, addr, password string) (Device, error) {
-	return s.AddDeviceWithSSH(name, addr, password, nil)
-}
-
-// AddDeviceWithSSH 一次提交设备基本字段和可选 SSH 配置。
-func (s *Store) AddDeviceWithSSH(name, addr, password string, ssh *DeviceSSH) (Device, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if other := duplicateAddr(&s.data, addr, ""); other != nil {
-		return Device{}, fmt.Errorf("%w: %s (%s)", ErrDuplicateAddr, addr, other.Name)
+	for _, d := range s.data.Devices {
+		if d.Addr == addr {
+			return Device{}, fmt.Errorf("设备地址 %s 已存在(%s)", addr, d.Name)
+		}
 	}
 	dev := &Device{
 		ID:        randomID(),
@@ -450,41 +252,29 @@ func (s *Store) AddDeviceWithSSH(name, addr, password string, ssh *DeviceSSH) (D
 		Password:  password,
 		CreatedAt: time.Now(),
 	}
-	if ssh != nil {
-		applySSH(dev, *ssh)
-	}
-	if err := s.commitLocked(func(next *persisted) error {
-		if other := duplicateAddr(next, addr, ""); other != nil {
-			return fmt.Errorf("%w: %s (%s)", ErrDuplicateAddr, addr, other.Name)
-		}
-		next.Devices = append(next.Devices, cloneDevice(dev))
-		return nil
-	}); err != nil {
+	s.data.Devices = append(s.data.Devices, dev)
+	if err := s.save(); err != nil {
+		s.data.Devices = s.data.Devices[:len(s.data.Devices)-1]
 		return Device{}, err
 	}
-	return *cloneDevice(dev), nil
+	return *dev, nil
 }
 
 // UpdateDevice 更新设备信息;password 为空表示保持不变。
 func (s *Store) UpdateDevice(id, name, addr, password string) (Device, error) {
-	return s.UpdateDeviceWithSSH(id, name, addr, password, nil)
-}
-
-// UpdateDeviceWithSSH 一次提交设备基本字段和 SSH 配置。ssh 为 nil 时不改 SSH。
-func (s *Store) UpdateDeviceWithSSH(id, name, addr, password string, ssh *DeviceSSH) (Device, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out Device
-	err := s.commitLocked(func(next *persisted) error {
-		d := findDevice(next, id)
-		if d == nil {
-			return ErrNotFound
+	for _, d := range s.data.Devices {
+		if d.ID != id {
+			continue
 		}
-		if other := duplicateAddr(next, addr, id); other != nil {
-			return fmt.Errorf("%w: %s (%s)", ErrDuplicateAddr, addr, other.Name)
+		for _, other := range s.data.Devices {
+			if other.ID != id && other.Addr == addr {
+				return Device{}, fmt.Errorf("设备地址 %s 已存在(%s)", addr, other.Name)
+			}
 		}
 		if d.Addr != addr {
-			d.Token = ""
+			d.Token = "" // 地址变化,令牌失效
 		}
 		d.Name = name
 		d.Addr = addr
@@ -492,106 +282,106 @@ func (s *Store) UpdateDeviceWithSSH(id, name, addr, password string, ssh *Device
 			d.Password = password
 			d.Token = ""
 		}
-		if ssh != nil {
-			applySSH(d, *ssh)
+		if err := s.save(); err != nil {
+			return Device{}, err
 		}
-		out = *cloneDevice(d)
-		return nil
-	})
-	if err != nil {
-		return Device{}, err
+		return *d, nil
 	}
-	return out, nil
+	return Device{}, ErrNotFound
 }
 
 // UpdateDeviceSSH 保存主机 SSH 关机配置。主机或用户名变化时清除已记录的主机指纹。
 func (s *Store) UpdateDeviceSSH(id string, cfg DeviceSSH) (Device, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var out Device
-	err := s.commitLocked(func(next *persisted) error {
-		d := findDevice(next, id)
-		if d == nil {
-			return ErrNotFound
+	for _, d := range s.data.Devices {
+		if d.ID != id {
+			continue
 		}
-		applySSH(d, cfg)
-		out = *cloneDevice(d)
-		return nil
-	})
-	if err != nil {
-		return Device{}, err
+		host := strings.TrimSpace(cfg.HostAddr)
+		user := strings.TrimSpace(cfg.User)
+		if d.HostAddr != host || d.SSHUser != user {
+			d.SSHHostKey = ""
+		}
+		d.HostAddr = host
+		d.SSHUser = user
+		if cfg.ClearPassword {
+			d.SSHPassword = ""
+		} else if cfg.Password != "" {
+			d.SSHPassword = cfg.Password
+		}
+		if cfg.PrivateKey != "" {
+			d.SSHPrivateKey = cfg.PrivateKey
+		}
+		if host == "" && user == "" {
+			d.SSHPassword = ""
+			d.SSHPrivateKey = ""
+			d.SSHHostKey = ""
+		}
+		if err := s.save(); err != nil {
+			return Device{}, err
+		}
+		return *d, nil
 	}
-	return out, nil
+	return Device{}, ErrNotFound
 }
 
 // SetDeviceSSHHostKey 记录首次成功连接时的主机公钥。
-func (s *Store) SetDeviceSSHHostKey(id, hostKey string) error {
+func (s *Store) SetDeviceSSHHostKey(id, hostKey string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.commitLocked(func(next *persisted) error {
-		d := findDevice(next, id)
-		if d == nil {
-			return ErrNotFound
+	for _, d := range s.data.Devices {
+		if d.ID == id {
+			d.SSHHostKey = strings.TrimSpace(hostKey)
+			_ = s.save()
+			return
 		}
-		d.SSHHostKey = strings.TrimSpace(hostKey)
-		return nil
-	})
+	}
 }
 
 // DeleteDevice 删除设备。
 func (s *Store) DeleteDevice(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.commitLocked(func(next *persisted) error {
-		for i, d := range next.Devices {
-			if d.ID == id {
-				next.Devices = append(next.Devices[:i], next.Devices[i+1:]...)
-				return nil
-			}
+	for i, d := range s.data.Devices {
+		if d.ID == id {
+			s.data.Devices = append(s.data.Devices[:i], s.data.Devices[i+1:]...)
+			return s.save()
 		}
-		return ErrNotFound
-	})
+	}
+	return ErrNotFound
 }
 
-// SetDeviceToken 缓存设备登录令牌。令牌未变化时跳过保存。
-func (s *Store) SetDeviceToken(id, token string) error {
+// SetDeviceToken 缓存设备登录令牌。
+func (s *Store) SetDeviceToken(id, token string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	d := findDevice(&s.data, id)
-	if d == nil {
-		return ErrNotFound
-	}
-	if d.Token == token {
-		return nil
-	}
-	return s.commitLocked(func(next *persisted) error {
-		cur := findDevice(next, id)
-		if cur == nil {
-			return ErrNotFound
+	for _, d := range s.data.Devices {
+		if d.ID == id {
+			d.Token = token
+			_ = s.save()
+			return
 		}
-		cur.Token = token
-		return nil
-	})
+	}
 }
 
 // SetDeviceFlag 记录最近一次设置的开关值,flag 取 "autoStart" 或 "childLock"。
-func (s *Store) SetDeviceFlag(id, flag string, v bool) error {
+func (s *Store) SetDeviceFlag(id, flag string, v bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.commitLocked(func(next *persisted) error {
-		d := findDevice(next, id)
-		if d == nil {
-			return ErrNotFound
+	for _, d := range s.data.Devices {
+		if d.ID == id {
+			val := v
+			switch flag {
+			case "autoStart":
+				d.AutoStart = &val
+			case "childLock":
+				d.ChildLock = &val
+			}
+			_ = s.save()
+			return
 		}
-		val := v
-		switch flag {
-		case "autoStart":
-			d.AutoStart = &val
-		case "childLock":
-			d.ChildLock = &val
-		}
-		return nil
-	})
+	}
 }
 
 // ---- HomeKit 配置与协议存储 ----
@@ -607,10 +397,13 @@ func (s *Store) HomeKitConfig() HomeKitConfig {
 func (s *Store) SetHomeKitConfig(cfg HomeKitConfig) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.commitLocked(func(next *persisted) error {
-		next.HomeKit = cfg
-		return nil
-	})
+	old := s.data.HomeKit
+	s.data.HomeKit = cfg
+	if err := s.save(); err != nil {
+		s.data.HomeKit = old
+		return err
+	}
+	return nil
 }
 
 // HomeKitStore 将现有原子 JSON 存储适配为 HAP 所需的键值存储。
@@ -625,14 +418,21 @@ func (s *Store) HomeKitStore() *HomeKitStore {
 func (h *HomeKitStore) Set(key string, value []byte) error {
 	h.s.mu.Lock()
 	defer h.s.mu.Unlock()
-	cp := cloneBytes(value)
-	return h.s.commitLocked(func(next *persisted) error {
-		if next.HomeKitData == nil {
-			next.HomeKitData = make(map[string][]byte)
+	if h.s.data.HomeKitData == nil {
+		h.s.data.HomeKitData = make(map[string][]byte)
+	}
+	old, hadOld := h.s.data.HomeKitData[key]
+	cp := append([]byte(nil), value...)
+	h.s.data.HomeKitData[key] = cp
+	if err := h.s.save(); err != nil {
+		if hadOld {
+			h.s.data.HomeKitData[key] = old
+		} else {
+			delete(h.s.data.HomeKitData, key)
 		}
-		next.HomeKitData[key] = cp
-		return nil
-	})
+		return err
+	}
+	return nil
 }
 
 func (h *HomeKitStore) Get(key string) ([]byte, error) {
@@ -648,16 +448,16 @@ func (h *HomeKitStore) Get(key string) ([]byte, error) {
 func (h *HomeKitStore) Delete(key string) error {
 	h.s.mu.Lock()
 	defer h.s.mu.Unlock()
-	if _, ok := h.s.data.HomeKitData[key]; !ok {
+	old, ok := h.s.data.HomeKitData[key]
+	if !ok {
 		return os.ErrNotExist
 	}
-	return h.s.commitLocked(func(next *persisted) error {
-		if _, ok := next.HomeKitData[key]; !ok {
-			return os.ErrNotExist
-		}
-		delete(next.HomeKitData, key)
-		return nil
-	})
+	delete(h.s.data.HomeKitData, key)
+	if err := h.s.save(); err != nil {
+		h.s.data.HomeKitData[key] = old
+		return err
+	}
+	return nil
 }
 
 func (h *HomeKitStore) KeysWithSuffix(suffix string) ([]string, error) {
@@ -677,16 +477,19 @@ func (h *HomeKitStore) KeysWithSuffix(suffix string) ([]string, error) {
 func (s *Store) ClearHomeKitPairings() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.commitLocked(func(next *persisted) error {
-		kept := make(map[string][]byte, len(next.HomeKitData))
-		for key, value := range next.HomeKitData {
-			if !strings.HasSuffix(key, ".pairing") {
-				kept[key] = value
-			}
+	old := s.data.HomeKitData
+	kept := make(map[string][]byte, len(old))
+	for key, value := range old {
+		if !strings.HasSuffix(key, ".pairing") {
+			kept[key] = value
 		}
-		next.HomeKitData = kept
-		return nil
-	})
+	}
+	s.data.HomeKitData = kept
+	if err := s.save(); err != nil {
+		s.data.HomeKitData = old
+		return err
+	}
+	return nil
 }
 
 // HomeKitPairingCount 返回已授权 Apple 控制器数量。
@@ -717,13 +520,14 @@ func (s *Store) EnsureUserHandle() ([]byte, error) {
 	if _, err := rand.Read(b); err != nil {
 		return nil, err
 	}
-	if err := s.commitLocked(func(next *persisted) error {
-		next.UserHandle = cloneBytes(b)
-		return nil
-	}); err != nil {
+	s.data.UserHandle = b
+	if err := s.save(); err != nil {
+		s.data.UserHandle = nil
 		return nil, err
 	}
-	return cloneBytes(b), nil
+	out := make([]byte, len(b))
+	copy(out, b)
+	return out, nil
 }
 
 // Passkeys 返回全部通行密钥的副本。
@@ -771,56 +575,40 @@ func (s *Store) AddPasskey(pk Passkey) error {
 			return errors.New("该通行密钥已注册")
 		}
 	}
-	return s.commitLocked(func(next *persisted) error {
-		for _, p := range next.Passkeys {
-			if p.ID == pk.ID {
-				return errors.New("该通行密钥已注册")
-			}
-		}
-		next.Passkeys = append(next.Passkeys, clonePasskey(&pk))
-		return nil
-	})
+	cp := pk
+	s.data.Passkeys = append(s.data.Passkeys, &cp)
+	if err := s.save(); err != nil {
+		s.data.Passkeys = s.data.Passkeys[:len(s.data.Passkeys)-1]
+		return err
+	}
+	return nil
 }
 
 // DeletePasskey 删除通行密钥。
 func (s *Store) DeletePasskey(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.commitLocked(func(next *persisted) error {
-		for i, p := range next.Passkeys {
-			if p.ID == id {
-				next.Passkeys = append(next.Passkeys[:i], next.Passkeys[i+1:]...)
-				return nil
-			}
+	for i, p := range s.data.Passkeys {
+		if p.ID == id {
+			s.data.Passkeys = append(s.data.Passkeys[:i], s.data.Passkeys[i+1:]...)
+			return s.save()
 		}
-		return ErrPasskeyNotFound
-	})
+	}
+	return errors.New("通行密钥不存在")
 }
 
 // UpdatePasskeyUsage 更新签名计数与最近使用时间。
 func (s *Store) UpdatePasskeyUsage(id string, signCount uint32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	found := false
 	for _, p := range s.data.Passkeys {
 		if p.ID == id {
-			found = true
-			break
+			p.SignCount = signCount
+			p.LastUsedAt = time.Now()
+			_ = s.save()
+			return
 		}
 	}
-	if !found {
-		return
-	}
-	_ = s.commitLocked(func(next *persisted) error {
-		for _, p := range next.Passkeys {
-			if p.ID == id {
-				p.SignCount = signCount
-				p.LastUsedAt = time.Now()
-				return nil
-			}
-		}
-		return nil
-	})
 }
 
 // ---- API Token ----
@@ -892,10 +680,10 @@ func (s *Store) CreateAPIToken(name string, scopes []string) (APIToken, string, 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.commitLocked(func(next *persisted) error {
-		next.APITokens = append(next.APITokens, cloneAPIToken(&rec))
-		return nil
-	}); err != nil {
+	cp := rec
+	s.data.APITokens = append(s.data.APITokens, &cp)
+	if err := s.save(); err != nil {
+		s.data.APITokens = s.data.APITokens[:len(s.data.APITokens)-1]
 		return APIToken{}, "", err
 	}
 	return rec, plain, nil
@@ -905,113 +693,26 @@ func (s *Store) CreateAPIToken(name string, scopes []string) (APIToken, string, 
 func (s *Store) DeleteAPIToken(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err := s.commitLocked(func(next *persisted) error {
-		for i, t := range next.APITokens {
-			if t.ID == id {
-				next.APITokens = append(next.APITokens[:i], next.APITokens[i+1:]...)
-				return nil
-			}
+	for i, t := range s.data.APITokens {
+		if t.ID == id {
+			s.data.APITokens = append(s.data.APITokens[:i], s.data.APITokens[i+1:]...)
+			return s.save()
 		}
-		return ErrAPITokenNotFound
-	})
-	if err == nil {
-		delete(s.pendingUsage, id)
 	}
-	return err
+	return ErrAPITokenNotFound
 }
 
 // TouchAPITokenUsage 更新最近使用时间(尽力写入)。
 func (s *Store) TouchAPITokenUsage(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	found := false
 	for _, t := range s.data.APITokens {
 		if t.ID == id {
-			found = true
-			if t.LastUsedAt.Before(time.Now()) {
-				t.LastUsedAt = time.Now()
-			}
-			break
-		}
-	}
-	if !found {
-		return
-	}
-	if s.pendingUsage == nil {
-		s.pendingUsage = make(map[string]time.Time)
-	}
-	s.pendingUsage[id] = time.Now()
-	s.usageOnce.Do(func() {
-		s.stopUsage = make(chan struct{})
-		every := s.usageEvery
-		if every <= 0 {
-			every = 5 * time.Minute
-		}
-		stop := s.stopUsage
-		go s.usageLoop(every, stop)
-	})
-}
-
-func (s *Store) usageLoop(every time.Duration, stop <-chan struct{}) {
-	ticker := time.NewTicker(every)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ticker.C:
-			_ = s.FlushAPITokenUsage()
-		case <-stop:
+			t.LastUsedAt = time.Now()
+			_ = s.save()
 			return
 		}
 	}
-}
-
-// SetUsageFlushInterval 仅供测试缩短统计落盘周期。
-func (s *Store) SetUsageFlushInterval(d time.Duration) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.usageEvery = d
-}
-
-// FlushAPITokenUsage 把待写的 Token 使用时间提交到磁盘。
-func (s *Store) FlushAPITokenUsage() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.pendingUsage) == 0 {
-		return nil
-	}
-	pending := s.pendingUsage
-	s.pendingUsage = make(map[string]time.Time)
-	err := s.commitLocked(func(next *persisted) error {
-		for id, used := range pending {
-			for _, t := range next.APITokens {
-				if t.ID == id && t.LastUsedAt.Before(used) {
-					t.LastUsedAt = used
-				}
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		for id, used := range pending {
-			if old, ok := s.pendingUsage[id]; !ok || old.Before(used) {
-				s.pendingUsage[id] = used
-			}
-		}
-		return err
-	}
-	return nil
-}
-
-// Close 停止统计循环并尽力刷新待写使用时间。
-func (s *Store) Close() error {
-	s.mu.Lock()
-	stop := s.stopUsage
-	s.stopUsage = nil
-	s.mu.Unlock()
-	if stop != nil {
-		close(stop)
-	}
-	return s.FlushAPITokenUsage()
 }
 
 func hashAPIToken(plain string) string {

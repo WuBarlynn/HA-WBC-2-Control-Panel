@@ -10,48 +10,27 @@ import (
 	"strings"
 	"time"
 
-	"net"
-
-	"ha-wbc-console/internal/device"
 	"ha-wbc-console/internal/homekit"
 	"ha-wbc-console/internal/store"
 	"ha-wbc-console/internal/wbc"
 	"ha-wbc-console/internal/webauthn"
 )
 
-// HomeKitBridge 是 HTTP 层通知桥接所需的最小接口。
-type HomeKitBridge interface {
-	SyncDevices() error
-	Status() homekit.Status
-	Configure(cfg store.HomeKitConfig, preferredIP net.IP) error
-	ResetPairings(preferredIP net.IP) error
-}
-
 // Server 控制台 HTTP 服务。
 type Server struct {
 	store      *store.Store
 	wbc        *wbc.Client
-	devices    *device.Service
 	sessions   *sessions
 	challenges *webauthn.Challenges
-	homekit    HomeKitBridge
+	homekit    *homekit.Manager
 	mux        *http.ServeMux
 }
 
 // New 创建服务并注册路由,webFS 为前端静态资源根(已定位到 web 目录)。
-func New(st *store.Store, webFS fs.FS, hk HomeKitBridge) *Server {
-	return NewWithDevices(st, webFS, hk, device.New(st, wbc.New(), nil))
-}
-
-// NewWithDevices 使用共享设备服务创建 HTTP 入口。
-func NewWithDevices(st *store.Store, webFS fs.FS, hk HomeKitBridge, devices *device.Service) *Server {
-	if devices == nil {
-		devices = device.New(st, wbc.New(), nil)
-	}
+func New(st *store.Store, webFS fs.FS, hk *homekit.Manager) *Server {
 	s := &Server{
 		store:      st,
 		wbc:        wbc.New(),
-		devices:    devices,
 		sessions:   newSessions(),
 		challenges: webauthn.NewChallenges(),
 		homekit:    hk,
@@ -160,21 +139,6 @@ func fail(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]any{"ok": false, "error": msg})
 }
 
-func writeStoreError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, store.ErrNotFound), errors.Is(err, store.ErrAPITokenNotFound), errors.Is(err, store.ErrPasskeyNotFound):
-		fail(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, store.ErrDuplicateAddr):
-		fail(w, http.StatusConflict, err.Error())
-	case errors.Is(err, store.ErrAlreadySetup), errors.Is(err, store.ErrNotInitialized):
-		fail(w, http.StatusConflict, err.Error())
-	case errors.Is(err, store.ErrPersist):
-		fail(w, http.StatusInternalServerError, "保存配置失败")
-	default:
-		fail(w, http.StatusInternalServerError, "保存配置失败")
-	}
-}
-
 // readBody 解析 JSON 请求体。
 func readBody(r *http.Request, v any) error {
 	defer r.Body.Close()
@@ -218,7 +182,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.SetupAdmin(body.Password); err != nil {
-		writeStoreError(w, err)
+		fail(w, http.StatusConflict, err.Error())
 		return
 	}
 	log.Printf("管理员密码已初始化")
@@ -271,7 +235,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusUnauthorized, "原密码错误")
 			return
 		}
-		writeStoreError(w, err)
+		fail(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	ok(w, nil)

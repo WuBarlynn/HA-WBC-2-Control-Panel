@@ -67,25 +67,10 @@ func HasAuth(password, privateKey string) bool {
 	return password != "" || strings.TrimSpace(privateKey) != "" || DefaultPrivateKey() != ""
 }
 
-// keyPathProvider 返回默认私钥候选路径。生产环境使用 defaultKeyPaths;
-// 测试可替换该函数,避免读取宿主机目录。
-var keyPathProvider = defaultKeyPaths
-
-// SetDefaultKeyPathProvider 仅供测试注入默认私钥搜索路径。传入 nil 恢复生产默认。
-func SetDefaultKeyPathProvider(fn func() []string) (restore func()) {
-	prev := keyPathProvider
-	if fn == nil {
-		keyPathProvider = defaultKeyPaths
-	} else {
-		keyPathProvider = fn
-	}
-	return func() { keyPathProvider = prev }
-}
-
 // DefaultPrivateKey 读取运行控制台这台机器上的默认 SSH 私钥。
 // 只查找固定路径,不接受浏览器传入的文件路径。
 func DefaultPrivateKey() string {
-	for _, path := range keyPathProvider() {
+	for _, path := range defaultKeyPaths() {
 		raw, err := os.ReadFile(path)
 		if err != nil || len(bytes.TrimSpace(raw)) == 0 {
 			continue

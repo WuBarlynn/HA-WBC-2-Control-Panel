@@ -23,7 +23,7 @@ import (
 	haplog "github.com/brutella/hap/log"
 	"github.com/brutella/hap/service"
 
-	"ha-wbc-console/internal/device"
+	"ha-wbc-console/internal/sshwin"
 	"ha-wbc-console/internal/store"
 	"ha-wbc-console/internal/wbc"
 )
@@ -78,7 +78,6 @@ type Manager struct {
 	mu          sync.Mutex
 	store       *store.Store
 	wbc         *wbc.Client
-	devices     *device.Service
 	version     string
 	cfg         store.HomeKitConfig
 	server      *hap.Server
@@ -91,22 +90,10 @@ type Manager struct {
 
 	deviceLocksMu sync.Mutex
 	deviceLocks   map[string]*sync.Mutex
-
-	closed       bool
-	generation   int
-	structure    string
-	rebuildCount int
-	retryCancel  context.CancelFunc
-	syncTimer    *time.Timer
 }
 
 // New 创建管理器并补齐首次使用所需的随机 PIN 与稳定 Setup ID。
 func New(st *store.Store, version string) (*Manager, error) {
-	return NewWithDevices(st, version, nil)
-}
-
-// NewWithDevices 使用共享设备服务创建 HomeKit 管理器。
-func NewWithDevices(st *store.Store, version string, devices *device.Service) (*Manager, error) {
 	cfg := st.HomeKitConfig()
 	changed := false
 	if strings.TrimSpace(cfg.Name) == "" {
@@ -140,13 +127,9 @@ func NewWithDevices(st *store.Store, version string, devices *device.Service) (*
 			return nil, fmt.Errorf("保存 HomeKit 初始配置失败: %w", err)
 		}
 	}
-	if devices == nil {
-		devices = device.New(st, wbc.New(), nil)
-	}
 	return &Manager{
 		store:       st,
 		wbc:         wbc.New(),
-		devices:     devices,
 		version:     version,
 		cfg:         cfg,
 		deviceLocks: make(map[string]*sync.Mutex),
@@ -166,94 +149,8 @@ func (m *Manager) Start() error {
 // Close 停止桥接服务但保留“已启用”配置，供下次启动自动恢复。
 func (m *Manager) Close() {
 	m.mu.Lock()
-	m.closed = true
-	if m.retryCancel != nil {
-		m.retryCancel()
-		m.retryCancel = nil
-	}
-	if m.syncTimer != nil {
-		m.syncTimer.Stop()
-		m.syncTimer = nil
-	}
-	m.mu.Unlock()
-	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stopLocked()
-}
-
-// StartSupervisor 在首次启动失败或运行中异常退出后按退避自动恢复。
-func (m *Manager) StartSupervisor() {
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return
-	}
-	if m.retryCancel != nil {
-		m.mu.Unlock()
-		return
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	m.retryCancel = cancel
-	m.mu.Unlock()
-	go m.supervise(ctx)
-}
-
-func (m *Manager) supervise(ctx context.Context) {
-	delays := []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second, 60 * time.Second}
-	attempt := 0
-	for {
-		m.mu.Lock()
-		enabled := m.cfg.Enabled
-		running := m.running
-		closed := m.closed
-		cfgErr := m.lastError
-		m.mu.Unlock()
-		if closed || !enabled {
-			return
-		}
-		if running {
-			attempt = 0
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(2 * time.Second):
-				continue
-			}
-		}
-		if isConfigError(cfgErr) {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(5 * time.Second):
-				continue
-			}
-		}
-		if err := m.Start(); err == nil {
-			attempt = 0
-			continue
-		}
-		wait := delays[attempt]
-		if attempt < len(delays)-1 {
-			attempt++
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(wait):
-		}
-	}
-}
-
-func isConfigError(msg string) bool {
-	return strings.Contains(msg, "最多支持") || strings.Contains(msg, "配件 ID 冲突") || strings.Contains(msg, "PIN")
-}
-
-func deviceStructure(devices []store.Device) string {
-	parts := make([]string, 0, len(devices))
-	for _, d := range devices {
-		parts = append(parts, d.ID+"|"+d.Name+"|"+d.Addr)
-	}
-	return strings.Join(parts, ";")
 }
 
 // Configure 保存配置并按需重启桥接服务。
@@ -296,63 +193,22 @@ func (m *Manager) Configure(cfg store.HomeKitConfig, preferredIP net.IP) error {
 		if err := m.startLocked(); err != nil {
 			return err
 		}
-		m.StartSupervisorLocked()
 	} else {
 		m.lastError = ""
-		if m.retryCancel != nil {
-			m.retryCancel()
-			m.retryCancel = nil
-		}
 	}
 	log.Printf("[homekit] 配置已更新: enabled=%t name=%q port=%d", cfg.Enabled, cfg.Name, cfg.Port)
 	return nil
 }
 
-// StartSupervisorLocked 在已持锁路径上启动监督循环。
-func (m *Manager) StartSupervisorLocked() {
-	if m.closed || m.retryCancel != nil {
-		return
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	m.retryCancel = cancel
-	go m.supervise(ctx)
-}
-
-// RebuildCount 返回桥重建次数,供测试使用。
-func (m *Manager) RebuildCount() int {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.rebuildCount
-}
-
-// SyncDevices 仅在配件结构或广播相关字段变化时重建桥。
+// SyncDevices 在设备增删改后重建桥配置；稳定的配件 ID 不会改变。
 func (m *Manager) SyncDevices() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.cfg.Enabled || m.closed {
+	if !m.cfg.Enabled {
 		return nil
 	}
-	next := deviceStructure(m.store.Devices())
-	if m.running && next == m.structure {
-		return nil
-	}
-	if m.syncTimer != nil {
-		m.syncTimer.Stop()
-	}
-	m.syncTimer = time.AfterFunc(150*time.Millisecond, func() {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		if !m.cfg.Enabled || m.closed {
-			return
-		}
-		cur := deviceStructure(m.store.Devices())
-		if m.running && cur == m.structure {
-			return
-		}
-		m.stopLocked()
-		_ = m.startLocked()
-	})
-	return nil
+	m.stopLocked()
+	return m.startLocked()
 }
 
 // ResetPairings 清除 Apple 家庭控制器授权并重新开放配对。
@@ -458,10 +314,6 @@ func (m *Manager) startLocked() error {
 	m.pollDone = pollDone
 	m.running = false
 	m.lastError = ""
-	m.generation++
-	gen := m.generation
-	m.structure = deviceStructure(devices)
-	m.rebuildCount++
 
 	go func() {
 		defer close(pollDone)
@@ -475,13 +327,12 @@ func (m *Manager) startLocked() error {
 		done <- err
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if m.server == srv && m.generation == gen {
+		if m.server == srv {
 			m.running = false
 			if err != nil {
 				m.lastError = err.Error()
 				log.Printf("[homekit] 服务异常停止: %v", err)
 			}
-			cancel()
 		}
 	}()
 
@@ -790,31 +641,98 @@ func (m *Manager) lockForDevice(id string) *sync.Mutex {
 	return mu
 }
 
+func (m *Manager) deviceCall(id string, fn func(store.Device, string) (map[string]any, error)) (map[string]any, error) {
+	mu := m.lockForDevice(id)
+	mu.Lock()
+	defer mu.Unlock()
+
+	dev, ok := m.store.Device(id)
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	token := dev.Token
+	if token == "" {
+		newToken, err := m.wbc.Login(dev.Addr, dev.Password)
+		if err != nil {
+			return nil, err
+		}
+		m.store.SetDeviceToken(id, newToken)
+		token = newToken
+	}
+	result, err := fn(dev, token)
+	var deviceErr *wbc.DeviceError
+	if err != nil && errors.As(err, &deviceErr) {
+		newToken, loginErr := m.wbc.Login(dev.Addr, dev.Password)
+		if loginErr != nil {
+			return nil, loginErr
+		}
+		m.store.SetDeviceToken(id, newToken)
+		return fn(dev, newToken)
+	}
+	return result, err
+}
+
 func (m *Manager) getState(id string) (deviceState, error) {
-	raw, err := m.devices.CachedState(context.Background(), id)
+	result, err := m.deviceCall(id, func(dev store.Device, token string) (map[string]any, error) {
+		return m.wbc.GetDeviceState(dev.Addr, token)
+	})
 	if err != nil {
 		return deviceState{}, err
 	}
-	parsed := device.ParseState(raw)
-	if err != nil {
-		return deviceState{}, err
-	}
-	if !parsed.Power.Known || parsed.AutoStart == nil || parsed.ChildLock == nil || parsed.Temp == nil {
+	power, powerOK := result["pW"].(bool)
+	autoStart, autoOK := result["aS"].(bool)
+	childLock, childOK := result["cL"].(bool)
+	temp, tempOK := result["tP"].(float64)
+	if !powerOK || !autoOK || !childOK || !tempOK {
 		return deviceState{}, errors.New("设备状态响应缺少 HomeKit 所需字段")
 	}
-	return deviceState{power: parsed.Power.On, autoStart: *parsed.AutoStart, childLock: *parsed.ChildLock, temp: *parsed.Temp}, nil
+	return deviceState{power: power, autoStart: autoStart, childLock: childLock, temp: temp}, nil
 }
 
 func (m *Manager) setPower(id string, on bool) error {
-	return m.devices.HomeKitPower(context.Background(), id, on)
+	if !on {
+		dev, ok := m.store.Device(id)
+		if !ok {
+			return store.ErrNotFound
+		}
+		if sshwin.Configured(dev.HostAddr, dev.SSHUser, dev.SSHPassword, dev.SSHPrivateKey) {
+			res, err := sshwin.Run(sshwin.Config{
+				Host:       dev.HostAddr,
+				User:       dev.SSHUser,
+				Password:   dev.SSHPassword,
+				PrivateKey: dev.SSHPrivateKey,
+				HostKey:    dev.SSHHostKey,
+			}, sshwin.ActionShutdown)
+			if res.HostKey != "" && res.HostKey != dev.SSHHostKey {
+				m.store.SetDeviceSSHHostKey(id, res.HostKey)
+			}
+			return err
+		}
+	}
+	_, err := m.deviceCall(id, func(dev store.Device, token string) (map[string]any, error) {
+		return m.wbc.SetPowerState(dev.Addr, token, on)
+	})
+	return err
 }
 
 func (m *Manager) setAutoStart(id string, on bool) error {
-	return m.devices.SetAutoStart(context.Background(), id, on)
+	_, err := m.deviceCall(id, func(dev store.Device, token string) (map[string]any, error) {
+		return m.wbc.SetAutoStartState(dev.Addr, token, on)
+	})
+	if err == nil {
+		m.store.SetDeviceFlag(id, "autoStart", on)
+	}
+	return err
 }
 
 func (m *Manager) setChildLock(id string, on bool) error {
-	return m.devices.SetChildLock(context.Background(), id, on)
+	_, err := m.deviceCall(id, func(dev store.Device, token string) (map[string]any, error) {
+		return m.wbc.SetChildLockState(dev.Addr, token, on)
+	})
+	if err == nil {
+		m.store.SetDeviceFlag(id, "childLock", on)
+	}
+	return err
 }
 
 func normalizePin(pin string) string {

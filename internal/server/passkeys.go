@@ -66,7 +66,7 @@ func (s *Server) handlePasskeyList(w http.ResponseWriter, r *http.Request) {
 // handlePasskeyDelete 删除通行密钥。
 func (s *Server) handlePasskeyDelete(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.DeletePasskey(r.PathValue("id")); err != nil {
-		writeStoreError(w, err)
+		fail(w, http.StatusNotFound, err.Error())
 		return
 	}
 	log.Printf("通行密钥已删除")

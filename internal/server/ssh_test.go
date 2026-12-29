@@ -93,23 +93,9 @@ func TestSSHConfigValidationAndSecretHiding(t *testing.T) {
 	}
 }
 
-func isolateHome(t *testing.T) string {
-	t.Helper()
+func TestAddDeviceWithoutPasswordWhenDefaultKeyExists(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	got, err := os.UserHomeDir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != home {
-		t.Fatalf("os.UserHomeDir() = %q, want temp dir %q", got, home)
-	}
-	return home
-}
-
-func TestAddDeviceWithoutPasswordWhenDefaultKeyExists(t *testing.T) {
-	home := isolateHome(t)
 	writeHomePrivateKey(t, home)
 
 	srv, _ := newTestServer(t)
@@ -129,34 +115,6 @@ func TestAddDeviceWithoutPasswordWhenDefaultKeyExists(t *testing.T) {
 	dev := out["data"].(map[string]any)
 	if dev["sshReady"] != true {
 		t.Fatalf("expected sshReady with default key: %v", dev)
-	}
-}
-
-func TestAddDeviceWithoutPasswordWhenNoKeysAvailable(t *testing.T) {
-	isolateHome(t)
-	restore := sshwin.SetDefaultKeyPathProvider(func() []string { return nil })
-	t.Cleanup(restore)
-
-	srv, st := newTestServer(t)
-	code, out := doJSON(t, srv, "POST", "/api/login", "", map[string]string{"password": "secret1"})
-	if code != 200 {
-		t.Fatalf("login: %d %v", code, out)
-	}
-	session := out["data"].(map[string]any)["token"].(string)
-
-	code, out = doJSON(t, srv, "POST", "/api/devices", session, map[string]any{
-		"name": "客厅电脑", "addr": "10.10.0.139", "password": "wifi-pass",
-		"hostAddr": "192.168.123.2", "sshUser": "winuser",
-	})
-	if code != 400 {
-		t.Fatalf("add without keys want 400, got %d %v", code, out)
-	}
-	errMsg, _ := out["error"].(string)
-	if !strings.Contains(errMsg, "未找到本机 SSH 私钥") {
-		t.Fatalf("expected identifiable config error, got %q", errMsg)
-	}
-	if n := len(st.Devices()); n != 0 {
-		t.Fatalf("device should not be added, got %d", n)
 	}
 }
 
