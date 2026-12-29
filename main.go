@@ -18,10 +18,12 @@ import (
 	"syscall"
 	"time"
 
+	"ha-wbc-console/internal/device"
 	"ha-wbc-console/internal/homekit"
 	"ha-wbc-console/internal/mockdev"
 	"ha-wbc-console/internal/server"
 	"ha-wbc-console/internal/store"
+	"ha-wbc-console/internal/wbc"
 )
 
 //go:embed all:web
@@ -77,7 +79,8 @@ func main() {
 		log.Fatalf("加载内嵌前端资源失败: %v", err)
 	}
 
-	homeKitManager, err := homekit.New(st, version)
+	deviceSvc := device.New(st, wbc.New(), nil)
+	homeKitManager, err := homekit.NewWithDevices(st, version, deviceSvc)
 	if err != nil {
 		log.Fatalf("初始化 HomeKit 失败: %v", err)
 	}
@@ -99,7 +102,7 @@ func main() {
 
 	httpServer := &http.Server{
 		Addr:              *addr,
-		Handler:           server.New(st, webFS, homeKitManager),
+		Handler:           server.NewWithDevices(st, webFS, homeKitManager, deviceSvc),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

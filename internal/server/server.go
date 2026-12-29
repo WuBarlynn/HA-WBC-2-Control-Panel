@@ -12,6 +12,7 @@ import (
 
 	"net"
 
+	"ha-wbc-console/internal/device"
 	"ha-wbc-console/internal/homekit"
 	"ha-wbc-console/internal/store"
 	"ha-wbc-console/internal/wbc"
@@ -30,6 +31,7 @@ type HomeKitBridge interface {
 type Server struct {
 	store      *store.Store
 	wbc        *wbc.Client
+	devices    *device.Service
 	sessions   *sessions
 	challenges *webauthn.Challenges
 	homekit    HomeKitBridge
@@ -38,9 +40,18 @@ type Server struct {
 
 // New 创建服务并注册路由,webFS 为前端静态资源根(已定位到 web 目录)。
 func New(st *store.Store, webFS fs.FS, hk HomeKitBridge) *Server {
+	return NewWithDevices(st, webFS, hk, device.New(st, wbc.New(), nil))
+}
+
+// NewWithDevices 使用共享设备服务创建 HTTP 入口。
+func NewWithDevices(st *store.Store, webFS fs.FS, hk HomeKitBridge, devices *device.Service) *Server {
+	if devices == nil {
+		devices = device.New(st, wbc.New(), nil)
+	}
 	s := &Server{
 		store:      st,
 		wbc:        wbc.New(),
+		devices:    devices,
 		sessions:   newSessions(),
 		challenges: webauthn.NewChallenges(),
 		homekit:    hk,

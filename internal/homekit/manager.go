@@ -23,7 +23,7 @@ import (
 	haplog "github.com/brutella/hap/log"
 	"github.com/brutella/hap/service"
 
-	"ha-wbc-console/internal/sshwin"
+	"ha-wbc-console/internal/device"
 	"ha-wbc-console/internal/store"
 	"ha-wbc-console/internal/wbc"
 )
@@ -78,6 +78,7 @@ type Manager struct {
 	mu          sync.Mutex
 	store       *store.Store
 	wbc         *wbc.Client
+	devices     *device.Service
 	version     string
 	cfg         store.HomeKitConfig
 	server      *hap.Server
@@ -94,6 +95,11 @@ type Manager struct {
 
 // New 创建管理器并补齐首次使用所需的随机 PIN 与稳定 Setup ID。
 func New(st *store.Store, version string) (*Manager, error) {
+	return NewWithDevices(st, version, nil)
+}
+
+// NewWithDevices 使用共享设备服务创建 HomeKit 管理器。
+func NewWithDevices(st *store.Store, version string, devices *device.Service) (*Manager, error) {
 	cfg := st.HomeKitConfig()
 	changed := false
 	if strings.TrimSpace(cfg.Name) == "" {
@@ -127,9 +133,13 @@ func New(st *store.Store, version string) (*Manager, error) {
 			return nil, fmt.Errorf("保存 HomeKit 初始配置失败: %w", err)
 		}
 	}
+	if devices == nil {
+		devices = device.New(st, wbc.New(), nil)
+	}
 	return &Manager{
 		store:       st,
 		wbc:         wbc.New(),
+		devices:     devices,
 		version:     version,
 		cfg:         cfg,
 		deviceLocks: make(map[string]*sync.Mutex),
@@ -641,103 +651,27 @@ func (m *Manager) lockForDevice(id string) *sync.Mutex {
 	return mu
 }
 
-func (m *Manager) deviceCall(id string, fn func(store.Device, string) (map[string]any, error)) (map[string]any, error) {
-	mu := m.lockForDevice(id)
-	mu.Lock()
-	defer mu.Unlock()
-
-	dev, ok := m.store.Device(id)
-	if !ok {
-		return nil, store.ErrNotFound
-	}
-	token := dev.Token
-	if token == "" {
-		newToken, err := m.wbc.Login(dev.Addr, dev.Password)
-		if err != nil {
-			return nil, err
-		}
-		_ = m.store.SetDeviceToken(id, newToken)
-		token = newToken
-	}
-	result, err := fn(dev, token)
-	var deviceErr *wbc.DeviceError
-	if err != nil && errors.As(err, &deviceErr) {
-		newToken, loginErr := m.wbc.Login(dev.Addr, dev.Password)
-		if loginErr != nil {
-			return nil, loginErr
-		}
-		_ = m.store.SetDeviceToken(id, newToken)
-		return fn(dev, newToken)
-	}
-	return result, err
-}
-
 func (m *Manager) getState(id string) (deviceState, error) {
-	result, err := m.deviceCall(id, func(dev store.Device, token string) (map[string]any, error) {
-		return m.wbc.GetDeviceState(dev.Addr, token)
-	})
+	parsed, err := m.devices.ParsedDeviceState(context.Background(), id)
 	if err != nil {
 		return deviceState{}, err
 	}
-	power, powerOK := result["pW"].(bool)
-	autoStart, autoOK := result["aS"].(bool)
-	childLock, childOK := result["cL"].(bool)
-	temp, tempOK := result["tP"].(float64)
-	if !powerOK || !autoOK || !childOK || !tempOK {
+	if !parsed.Power.Known || parsed.AutoStart == nil || parsed.ChildLock == nil || parsed.Temp == nil {
 		return deviceState{}, errors.New("设备状态响应缺少 HomeKit 所需字段")
 	}
-	return deviceState{power: power, autoStart: autoStart, childLock: childLock, temp: temp}, nil
+	return deviceState{power: parsed.Power.On, autoStart: *parsed.AutoStart, childLock: *parsed.ChildLock, temp: *parsed.Temp}, nil
 }
 
 func (m *Manager) setPower(id string, on bool) error {
-	if !on {
-		dev, ok := m.store.Device(id)
-		if !ok {
-			return store.ErrNotFound
-		}
-		if sshwin.Configured(dev.HostAddr, dev.SSHUser, dev.SSHPassword, dev.SSHPrivateKey) {
-			res, err := sshwin.Run(sshwin.Config{
-				Host:       dev.HostAddr,
-				User:       dev.SSHUser,
-				Password:   dev.SSHPassword,
-				PrivateKey: dev.SSHPrivateKey,
-				HostKey:    dev.SSHHostKey,
-			}, sshwin.ActionShutdown)
-			if res.HostKey != "" && res.HostKey != dev.SSHHostKey {
-				if saveErr := m.store.SetDeviceSSHHostKey(id, res.HostKey); saveErr != nil {
-					log.Printf("[homekit] 主机指纹未保存 device=%s", id)
-					if err == nil {
-						return saveErr
-					}
-				}
-			}
-			return err
-		}
-	}
-	_, err := m.deviceCall(id, func(dev store.Device, token string) (map[string]any, error) {
-		return m.wbc.SetPowerState(dev.Addr, token, on)
-	})
-	return err
+	return m.devices.HomeKitPower(context.Background(), id, on)
 }
 
 func (m *Manager) setAutoStart(id string, on bool) error {
-	_, err := m.deviceCall(id, func(dev store.Device, token string) (map[string]any, error) {
-		return m.wbc.SetAutoStartState(dev.Addr, token, on)
-	})
-	if err == nil {
-		_ = m.store.SetDeviceFlag(id, "autoStart", on)
-	}
-	return err
+	return m.devices.SetAutoStart(context.Background(), id, on)
 }
 
 func (m *Manager) setChildLock(id string, on bool) error {
-	_, err := m.deviceCall(id, func(dev store.Device, token string) (map[string]any, error) {
-		return m.wbc.SetChildLockState(dev.Addr, token, on)
-	})
-	if err == nil {
-		_ = m.store.SetDeviceFlag(id, "childLock", on)
-	}
-	return err
+	return m.devices.SetChildLock(context.Background(), id, on)
 }
 
 func normalizePin(pin string) string {
