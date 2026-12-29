@@ -44,7 +44,8 @@ jobs:
       - name: Test
         run: |
           go test -count=1 ./...
-          (cd third_party/dnssd && go test ./...)
+          # TestRegisterServiceWithExplicitIP 绑定 macOS 的 lo0，Linux runner 上基线即失败。
+          (cd third_party/dnssd && go test ./... -skip TestRegisterServiceWithExplicitIP)
 
       - name: Build
         run: VERSION="${{ steps.version.outputs.version }}" bash build.sh
