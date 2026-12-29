@@ -118,6 +118,10 @@ type Store struct {
 	data         persisted
 	persistCount int
 	writeHook    func(path string, payload []byte) error
+	pendingUsage map[string]time.Time
+	usageEvery   time.Duration
+	stopUsage    chan struct{}
+	usageOnce    sync.Once
 }
 
 // PersistCount 返回成功提交到磁盘的次数。
@@ -901,7 +905,7 @@ func (s *Store) CreateAPIToken(name string, scopes []string) (APIToken, string, 
 func (s *Store) DeleteAPIToken(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.commitLocked(func(next *persisted) error {
+	err := s.commitLocked(func(next *persisted) error {
 		for i, t := range next.APITokens {
 			if t.ID == id {
 				next.APITokens = append(next.APITokens[:i], next.APITokens[i+1:]...)
@@ -910,6 +914,10 @@ func (s *Store) DeleteAPIToken(id string) error {
 		}
 		return ErrAPITokenNotFound
 	})
+	if err == nil {
+		delete(s.pendingUsage, id)
+	}
+	return err
 }
 
 // TouchAPITokenUsage 更新最近使用时间(尽力写入)。
@@ -920,21 +928,89 @@ func (s *Store) TouchAPITokenUsage(id string) {
 	for _, t := range s.data.APITokens {
 		if t.ID == id {
 			found = true
+			if t.LastUsedAt.Before(time.Now()) {
+				t.LastUsedAt = time.Now()
+			}
 			break
 		}
 	}
 	if !found {
 		return
 	}
-	_ = s.commitLocked(func(next *persisted) error {
-		for _, t := range next.APITokens {
-			if t.ID == id {
-				t.LastUsedAt = time.Now()
-				return nil
+	if s.pendingUsage == nil {
+		s.pendingUsage = make(map[string]time.Time)
+	}
+	s.pendingUsage[id] = time.Now()
+	s.usageOnce.Do(func() {
+		s.stopUsage = make(chan struct{})
+		every := s.usageEvery
+		if every <= 0 {
+			every = 5 * time.Minute
+		}
+		go s.usageLoop(every)
+	})
+}
+
+func (s *Store) usageLoop(every time.Duration) {
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			_ = s.FlushAPITokenUsage()
+		case <-s.stopUsage:
+			return
+		}
+	}
+}
+
+// SetUsageFlushInterval 仅供测试缩短统计落盘周期。
+func (s *Store) SetUsageFlushInterval(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.usageEvery = d
+}
+
+// FlushAPITokenUsage 把待写的 Token 使用时间提交到磁盘。
+func (s *Store) FlushAPITokenUsage() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.pendingUsage) == 0 {
+		return nil
+	}
+	pending := s.pendingUsage
+	s.pendingUsage = make(map[string]time.Time)
+	err := s.commitLocked(func(next *persisted) error {
+		for id, used := range pending {
+			for _, t := range next.APITokens {
+				if t.ID == id && t.LastUsedAt.Before(used) {
+					t.LastUsedAt = used
+				}
 			}
 		}
 		return nil
 	})
+	if err != nil {
+		for id, used := range pending {
+			if old, ok := s.pendingUsage[id]; !ok || old.Before(used) {
+				s.pendingUsage[id] = used
+			}
+		}
+		return err
+	}
+	return nil
+}
+
+// Close 停止统计循环并尽力刷新待写使用时间。
+func (s *Store) Close() error {
+	s.mu.Lock()
+	stop := s.stopUsage
+	s.stopUsage = nil
+	s.mu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+	return s.FlushAPITokenUsage()
 }
 
 func hashAPIToken(plain string) string {

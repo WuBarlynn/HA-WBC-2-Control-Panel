@@ -91,6 +91,13 @@ type Manager struct {
 
 	deviceLocksMu sync.Mutex
 	deviceLocks   map[string]*sync.Mutex
+
+	closed       bool
+	generation   int
+	structure    string
+	rebuildCount int
+	retryCancel  context.CancelFunc
+	syncTimer    *time.Timer
 }
 
 // New 创建管理器并补齐首次使用所需的随机 PIN 与稳定 Setup ID。
@@ -159,8 +166,94 @@ func (m *Manager) Start() error {
 // Close 停止桥接服务但保留“已启用”配置，供下次启动自动恢复。
 func (m *Manager) Close() {
 	m.mu.Lock()
+	m.closed = true
+	if m.retryCancel != nil {
+		m.retryCancel()
+		m.retryCancel = nil
+	}
+	if m.syncTimer != nil {
+		m.syncTimer.Stop()
+		m.syncTimer = nil
+	}
+	m.mu.Unlock()
+	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stopLocked()
+}
+
+// StartSupervisor 在首次启动失败或运行中异常退出后按退避自动恢复。
+func (m *Manager) StartSupervisor() {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	if m.retryCancel != nil {
+		m.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.retryCancel = cancel
+	m.mu.Unlock()
+	go m.supervise(ctx)
+}
+
+func (m *Manager) supervise(ctx context.Context) {
+	delays := []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second, 60 * time.Second}
+	attempt := 0
+	for {
+		m.mu.Lock()
+		enabled := m.cfg.Enabled
+		running := m.running
+		closed := m.closed
+		cfgErr := m.lastError
+		m.mu.Unlock()
+		if closed || !enabled {
+			return
+		}
+		if running {
+			attempt = 0
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+				continue
+			}
+		}
+		if isConfigError(cfgErr) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+				continue
+			}
+		}
+		if err := m.Start(); err == nil {
+			attempt = 0
+			continue
+		}
+		wait := delays[attempt]
+		if attempt < len(delays)-1 {
+			attempt++
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
+}
+
+func isConfigError(msg string) bool {
+	return strings.Contains(msg, "最多支持") || strings.Contains(msg, "配件 ID 冲突") || strings.Contains(msg, "PIN")
+}
+
+func deviceStructure(devices []store.Device) string {
+	parts := make([]string, 0, len(devices))
+	for _, d := range devices {
+		parts = append(parts, d.ID+"|"+d.Name+"|"+d.Addr)
+	}
+	return strings.Join(parts, ";")
 }
 
 // Configure 保存配置并按需重启桥接服务。
@@ -203,22 +296,63 @@ func (m *Manager) Configure(cfg store.HomeKitConfig, preferredIP net.IP) error {
 		if err := m.startLocked(); err != nil {
 			return err
 		}
+		m.StartSupervisorLocked()
 	} else {
 		m.lastError = ""
+		if m.retryCancel != nil {
+			m.retryCancel()
+			m.retryCancel = nil
+		}
 	}
 	log.Printf("[homekit] 配置已更新: enabled=%t name=%q port=%d", cfg.Enabled, cfg.Name, cfg.Port)
 	return nil
 }
 
-// SyncDevices 在设备增删改后重建桥配置；稳定的配件 ID 不会改变。
+// StartSupervisorLocked 在已持锁路径上启动监督循环。
+func (m *Manager) StartSupervisorLocked() {
+	if m.closed || m.retryCancel != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.retryCancel = cancel
+	go m.supervise(ctx)
+}
+
+// RebuildCount 返回桥重建次数,供测试使用。
+func (m *Manager) RebuildCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.rebuildCount
+}
+
+// SyncDevices 仅在配件结构或广播相关字段变化时重建桥。
 func (m *Manager) SyncDevices() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.cfg.Enabled {
+	if !m.cfg.Enabled || m.closed {
 		return nil
 	}
-	m.stopLocked()
-	return m.startLocked()
+	next := deviceStructure(m.store.Devices())
+	if m.running && next == m.structure {
+		return nil
+	}
+	if m.syncTimer != nil {
+		m.syncTimer.Stop()
+	}
+	m.syncTimer = time.AfterFunc(150*time.Millisecond, func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if !m.cfg.Enabled || m.closed {
+			return
+		}
+		cur := deviceStructure(m.store.Devices())
+		if m.running && cur == m.structure {
+			return
+		}
+		m.stopLocked()
+		_ = m.startLocked()
+	})
+	return nil
 }
 
 // ResetPairings 清除 Apple 家庭控制器授权并重新开放配对。
@@ -324,6 +458,10 @@ func (m *Manager) startLocked() error {
 	m.pollDone = pollDone
 	m.running = false
 	m.lastError = ""
+	m.generation++
+	gen := m.generation
+	m.structure = deviceStructure(devices)
+	m.rebuildCount++
 
 	go func() {
 		defer close(pollDone)
@@ -337,12 +475,13 @@ func (m *Manager) startLocked() error {
 		done <- err
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if m.server == srv {
+		if m.server == srv && m.generation == gen {
 			m.running = false
 			if err != nil {
 				m.lastError = err.Error()
 				log.Printf("[homekit] 服务异常停止: %v", err)
 			}
+			cancel()
 		}
 	}()
 
